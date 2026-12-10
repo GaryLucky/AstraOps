@@ -1,8 +1,8 @@
 # AstraOps
 
-AstraOps 是一个基于 **LangChain 1.x + LangGraph 1.x** 的模块化 Agent 运行时，提供本地 Web 工作台和命令行入口。工作台使用 **Vue 3 + TypeScript**，通过 FastAPI 与 Agent 通信。
+AstraOps 是一个基于 **LangChain 1.x + LangGraph 1.x** 的本地 Agent 运行时。它能把一个请求拆成可跟踪的执行计划，调用工具或委派给其他 Agent，并把会话、审批和执行记录保存到工作区。你可以通过 **Vue 3 + TypeScript** 工作台交互，也可以从 Python CLI 运行同一套 Agent。
 
-[本地启动](#快速启动) · [前端开发](frontend/README.md#本地开发) · [API 契约](backend/API-v0.1.md)
+[工作台预览](#工作台预览) · [快速启动](#快速启动) · [系统架构](#系统架构) · [前端开发](frontend/README.md#本地开发) · [API 契约](backend/API-v0.1.md)
 
 ## 工作台预览
 
@@ -11,6 +11,12 @@ AstraOps 是一个基于 **LangChain 1.x + LangGraph 1.x** 的模块化 Agent �
 Agent 调用 `todo_write` 时，对话会显示每个步骤的状态、完成数量和进度条。展开「调用过程」可以查看模型调用、工具执行、审批和耗时。回复支持流式输出与 Markdown 渲染。
 
 ![AstraOps 工作台展示执行计划、调用过程入口和会话详情](docs/images/workbench-plan.png)
+
+### 主 Agent 与子代理协作
+
+这个示例把一场讨论拆成三轮：提出立场、从反方质疑、再回应并修正观点，最后汇总各轮结果。工作台把执行计划和调用过程放在同一轮对话里，便于回看 Agent 做了哪些步骤、调用了哪些工具。
+
+![三轮子代理讨论的执行计划，以及调用过程入口](docs/images/subagent-collaboration.png)
 
 ### 定时任务回到原会话
 
@@ -51,6 +57,11 @@ npm run dev
 
 打开 [AstraOps 工作台](http://127.0.0.1:5173/) 或 [FastAPI 接口文档](http://127.0.0.1:8000/docs)。Web 默认使用 `workspace/`。如果要同时运行 CLI 和 Web，可以用 CLI 的 `--workspace` 或后端的 `ASTRAOPS_WEB_WORKSPACE` 为两者指定不同工作区。
 
+初次使用可以试试这两条请求。多步骤任务在 Agent 创建清单后会显示执行计划。定时任务到期时需要后端保持运行。
+
+- 「检查当前工作区，分三步列出测试入口，最后汇总验证结果。」
+- 「两分钟后在这个会话里发一条问候，只执行一次。」
+
 ### 启动 CLI
 
 在仓库根目录启动交互模式或执行一个明确目标。
@@ -60,9 +71,76 @@ python main.py --workspace ./workspace
 python main.py --workspace ./workspace "/goal 找出项目的测试入口并给出验证步骤"
 ```
 
-可编辑安装后也可以使用 `astraops` 命令。Agent 代码位于 [backend/app/agent/](backend/app/agent/)，工作台源码位于 [frontend/src/](frontend/src/)。
+可编辑安装后也可以使用 `astraops` 命令。CLI 支持 `/goal`、`/status`、`/continue`、`/trace` 和恢复历史会话。 [CLI 使用手册](workspace/MANUAL.md)
 
-## 架构概览
+## 系统架构
+
+![AstraOps 分层架构，包含 Web 与 CLI 接口、AstraRuntime 和 LangGraph 主图、AstraBus 三条通道及工作区存储](docs/images/astraops-architecture.png)
+
+### 接入层与 API
+
+Web 前端负责会话列表、输入、Markdown 回复、计划进度和审批界面。开发时 Vite 将 API 请求代理给本地 FastAPI。FastAPI 负责校验请求、读取会话并驱动 Agent，普通接口返回 JSON，流式接口用 NDJSON 分别传输回复增量、调用事件、计划更新和最终会话快照。CLI 直接调用同一个运行时。 [前端源码](frontend/src/) · [API 契约](backend/API-v0.1.md)
+
+### 运行时与会话
+
+**`AstraRuntime`** 在一个工作区内组装模型适配器、工具、事件总线、检查点和各个能力模块。**LangGraph 主图**负责上下文准备、模型调用、工具审批与执行以及目标核验。需要人工确认时，主图暂停并保存检查点。批准或拒绝后，运行时根据原会话继续执行。 [运行时入口](backend/app/agent/host/runtime.py) · [主图](backend/app/agent/graphs/main_graph.py)
+
+模型配置由后端读取。主模型负责处理请求和调用工具，`/goal` 模式可以配置独立的评估模型检查完成条件。长会话由压缩模块整理上下文，必要时将完整记录归档到工作区。 [模型配置](backend/app/agent/config.py) · [目标核验](backend/app/agent/graphs/goal_node.py)
+
+### 计划、协作与任务
+
+| 能力 | 适用场景 | 系统如何管理 |
+|---|---|---|
+| `todo_write` 执行计划 | 跟踪当前请求里的几个步骤 | 每次更新替换清单并推送到聊天页。计划按所属请求写入会话检查点。 |
+| `subagent` 单次子代理 | 委派一次独立检查、分析或观点审阅 | 每次调用使用独立的 Agent 上下文，把本次结果作为工具消息返回给主 Agent。 |
+| Teammate 队友 | 对同一成员多次追问，或先审批计划再继续 | 队友保留自身上下文，经会话邮箱收发消息，空闲后仍可接收后续任务。 |
+| Task DAG 与 Git Worktree | 管理跨轮次、可分配且有依赖的开发任务 | 持久化任务 ID、状态、负责人和依赖。任务可绑定独立的 Git worktree。 |
+| Workflow 工作流 | 重复运行预先注册的多步任务 | 通过 LangGraph `Send` 并发执行子步骤，用执行日志支持恢复，并限制并发和 Token 预算。 |
+| Cron 与后台命令 | 延后处理、周期执行或等待耗时命令 | 定时触发和后台完成事件会进入入站队列，供对应会话在可继续时处理。 |
+
+Skills 按需提供任务指引。MCP 可连接宿主配置的 Stdio 服务，将可用工具接入运行时。Web 端按策略弹出工具审批，文件工具也会校验目标路径是否在当前工作区内。 [工具封装](backend/app/agent/tools/) · [协作引擎](backend/app/agent/graphs/team_graph.py) · [权限策略](backend/app/agent/engines/hooks_policy/)
+
+### AstraBus 的三条通道
+
+| 通道 | 职责 | 典型事件 |
+|---|---|---|
+| `EventBus` | 发布运行事件，提供工具执行前的拦截机制 | 模型调用、工具执行、审批、目标状态 |
+| `IngressBus` | 按 `thread_id` 保存待处理事件，支持领取和确认 | 定时任务触发、后台命令完成、队友回信 |
+| `MailboxBus` | 队友之间点对点收发，关联计划审批和关闭请求 | 主 Agent 派工、队友回信、计划审批 |
+
+例如定时任务引擎会把到期事件投递给原会话。后端在该会话满足继续执行条件时消费队列，并将新结果保存到会话。工作台同步会话状态后显示触发记录和回复。 [总线实现](backend/app/agent/engines/bus/) · [Web 会话服务](backend/app/modules/chat/service.py)
+
+### 工作区存储与恢复
+
+以下路径均相对于 Agent 使用的工作区。
+
+| 路径 | 保存内容 |
+|---|---|
+| `.agent/checkpoints.sqlite` | LangGraph 检查点，包括会话状态、执行计划和待审批中断 |
+| `.agent/ingress_queue.json` | 已入队的异步事件 |
+| `.agent/traces/` | 按会话记录的 JSONL 调用事件，用于回看模型和工具活动 |
+| `.transcripts/` | 上下文压缩时归档的完整消息记录 |
+| `.memory/` | 长期记忆文档及其索引 |
+| `.tasks/`、`.worktrees/` | 任务记录和任务绑定的 Git worktree |
+| `.mailboxes/` | Agent 邮箱文件 |
+| `.scheduled_tasks.json` | 定时任务及其调度状态 |
+
+重启后可以用原会话 ID 读取已保存的状态和待审批记录。队友在线状态属于当前运行进程，需要在服务启动后重新派工。CLI 和 Web 通过工作区锁协调访问。 [检查点实现](backend/app/infra/checkpointer.py) · [工作区数据说明](workspace/MANUAL.md)
+
+## 代码目录
+
+| 路径 | 职责 |
+|---|---|
+| [frontend/src/](frontend/src/) | Vue 工作台、流式 API 客户端、执行计划与调用过程组件 |
+| [backend/app/modules/chat/](backend/app/modules/chat/) | 会话、聊天、审批接口及流式事件投影 |
+| [backend/app/core/](backend/app/core/) | 配置、路径与 Web 运行时生命周期 |
+| [backend/app/agent/host/](backend/app/agent/host/) | 运行时组装、CLI 入口及会话管理 |
+| [backend/app/agent/graphs/](backend/app/agent/graphs/) | 主图、目标核验、子代理、队友和工作流 |
+| [backend/app/agent/engines/](backend/app/agent/engines/) | 总线、工具权限、记忆、调度和任务等能力模块 |
+| [backend/app/infra/](backend/app/infra/) | 模型适配、SQLite 检查点、锁、存储及调用记录 |
+| [backend/tests/](backend/tests/) | 运行时、Web API 和持久化回归测试 |
+
+## 引擎索引
 
 AstraOps 源自 `aitrace` 的四引擎方案，当前由一个基础设施层和 13 个子引擎组成。
 

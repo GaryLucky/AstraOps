@@ -14,6 +14,7 @@ dependencies = [
     "langchain-core>=1.0.0",
     "langgraph>=1.0.0",
     "langgraph-checkpoint>=3.0.0",
+    "ormsgpack>=1.10.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.0.0",
     "python-dotenv>=1.0.0",
@@ -29,39 +30,37 @@ web = ["fastapi>=0.115", "uvicorn>=0.34"]
 dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0", "httpx>=0.27"]
 
 [project.scripts]
-astraops = "astraops.host.cli:main_sync"
+astraops = "backend.app.agent.host.cli:main_sync"
 
 [tool.setuptools]
-package-dir = { astraops = "backend/agent/src", "astraops._bundled_skills" = "backend/agent/skills", astraops_web = "backend/app", "astraops_web._frontend" = "frontend" }
 packages = [
-    "astraops",
-    "astraops._bundled_skills",
-    "astraops.engines",
-    "astraops.engines.background",
-    "astraops.engines.bus",
-    "astraops.engines.compaction",
-    "astraops.engines.cron",
-    "astraops.engines.hooks_policy",
-    "astraops.engines.mcp",
-    "astraops.engines.memory",
-    "astraops.engines.skills",
-    "astraops.engines.task_worktree",
-    "astraops.graphs",
-    "astraops.host",
-    "astraops.infra",
-    "astraops.tools",
-    "astraops_web",
-    "astraops_web.core",
-    "astraops_web.modules",
-    "astraops_web.modules.chat",
-    "astraops_web._frontend",
+    "backend",
+    "backend.app",
+    "backend.app.agent",
+    "backend.app.agent.skills",
+    "backend.app.agent.engines",
+    "backend.app.agent.engines.background",
+    "backend.app.agent.engines.bus",
+    "backend.app.agent.engines.compaction",
+    "backend.app.agent.engines.cron",
+    "backend.app.agent.engines.hooks_policy",
+    "backend.app.agent.engines.mcp",
+    "backend.app.agent.engines.memory",
+    "backend.app.agent.engines.skills",
+    "backend.app.agent.engines.task_worktree",
+    "backend.app.agent.graphs",
+    "backend.app.agent.host",
+    "backend.app.agent.tools",
+    "backend.app.core",
+    "backend.app.infra",
+    "backend.app.modules",
+    "backend.app.modules.chat",
 ]
 
 [tool.setuptools.package-data]
-"astraops._bundled_skills" = ["*/SKILL.md", "*/references/*.md", "*/references/*.py", "*/scripts/*.py"]
-"astraops_web._frontend" = ["*.html", "*.css", "*.js"]
+"backend.app.agent.skills" = ["*/SKILL.md", "*/references/*.md", "*/references/*.py", "*/scripts/*.py"]
 
 [tool.pytest.ini_options]
-testpaths = ["backend/agent/tests", "backend/tests"]
+testpaths = ["backend/tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

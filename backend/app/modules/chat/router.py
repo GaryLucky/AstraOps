@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import StreamingResponse
 
 from ...core.errors import APIError
 from .schemas import (
@@ -17,6 +18,7 @@ from .schemas import (
     TurnResult,
 )
 from .service import ChatService
+from .stream import TurnStreamResponse
 
 router = APIRouter(
     prefix="/api/v1", tags=["Sessions and chat"],
@@ -24,10 +26,17 @@ router = APIRouter(
 )
 
 
-async def chat_service(request: Request) -> AsyncIterator[ChatService]:
+async def get_chat_service(request: Request) -> ChatService:
     service = request.app.state.chat
     if service is None:
         raise APIError(503, "SETUP_REQUIRED", "请配置模型和 API Key，然后重启 Web 服务。")
+    return service
+
+
+RuntimeService = Annotated[ChatService, Depends(get_chat_service)]
+
+
+async def chat_service(service: RuntimeService) -> AsyncIterator[ChatService]:
     async with service.operation():
         yield service
 
@@ -63,3 +72,20 @@ async def approve(body: ApprovalRequest, service: Service) -> TurnResult:
 @router.post("/chat/poll")
 async def poll(body: SessionRequest, service: Service) -> TurnResult:
     return await service.poll(body.thread_id)
+
+
+@router.post("/chat/stream", status_code=200, response_class=TurnStreamResponse)
+async def stream_chat(body: ChatRequest, service: RuntimeService) -> StreamingResponse:
+    return TurnStreamResponse(service, body.thread_id, lambda: service.chat(body.thread_id, body.prompt))
+
+
+@router.post("/chat/approval/stream", status_code=200, response_class=TurnStreamResponse)
+async def stream_approval(body: ApprovalRequest, service: RuntimeService) -> StreamingResponse:
+    return TurnStreamResponse(
+        service, body.thread_id, lambda: service.approve(body.thread_id, body.interrupt_id, body.approved),
+    )
+
+
+@router.post("/chat/poll/stream", status_code=200, response_class=TurnStreamResponse)
+async def stream_poll(body: SessionRequest, service: RuntimeService) -> StreamingResponse:
+    return TurnStreamResponse(service, body.thread_id, lambda: service.poll(body.thread_id))

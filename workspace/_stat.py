@@ -1,10 +1,10 @@
 import pathlib
 
-root = pathlib.Path(__file__).resolve().parent.parent / "backend" / "agent" / "src"
+root = pathlib.Path(__file__).resolve().parent.parent / "backend" / "app"
 rows = []
 tot = 0
 for p in sorted(root.rglob("*.py")):
-    if "__pycache__" in str(p):
+    if "__pycache__" in p.parts or p.is_relative_to(root / "agent" / "skills"):
         continue
     n = len(p.read_text(encoding="utf-8").splitlines())
     tot += n

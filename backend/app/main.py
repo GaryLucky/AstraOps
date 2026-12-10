@@ -1,41 +1,25 @@
-"""FastAPI entry point for the local AstraOps Web console."""
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+"""FastAPI entry point for the local AstraOps API."""
+from collections.abc import Callable
+from functools import partial
 import logging
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, Response
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import Response
 from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from astraops import __version__
-from astraops.config import AstraConfig
-from astraops.engines.bus import InterceptVerdict
-from astraops.host.runtime import AstraRuntime
-from astraops.infra.locking import file_lock
+from backend.app.agent import __version__
+from backend.app.agent.config import AstraConfig
+from backend.app.agent.host import AstraRuntime
 
-from .core.config import frontend_dir, load_runtime_config
+from .core.config import WEB_ALLOWED_HOSTS, WEB_LOCAL_PEERS
 from .core.errors import APIError
+from .core.runtime import build_runtime, runtime_lifespan
 from .modules.chat.router import router
 from .modules.chat.schemas import Health
-from .modules.chat.service import ChatService
 
 logger = logging.getLogger(__name__)
-
-
-def build_runtime(config: AstraConfig) -> AstraRuntime:
-    runtime = AstraRuntime(config, shell_approval="always")
-
-    def authorize_delegation(context):
-        tool = str(context.get("name", ""))
-        if tool.lower() in {"subagent", "spawn_teammate", "connect_mcp", "workflow"}:
-            return InterceptVerdict("confirm", f"请确认执行 {tool}。")
-        return None
-
-    runtime.bus.events.register_interceptor("pre_tool_use", authorize_delegation)
-    return runtime
 
 
 def create_app(
@@ -43,38 +27,20 @@ def create_app(
     *,
     runtime_factory: Callable[[AstraConfig], AstraRuntime] = build_runtime,
 ) -> FastAPI:
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        settings = config if config is not None else load_runtime_config()
-        app.state.config = settings
-        app.state.chat = None
-        if not settings.api_key:
-            yield
-            return
-        lock_path = settings.workspace / ".agent" / "session.lock"
-        with file_lock(lock_path, non_blocking=True):
-            runtime = runtime_factory(settings)
-            try:
-                runtime.cron.start()
-                app.state.chat = ChatService(runtime)
-                yield
-            finally:
-                app.state.chat = None
-                await runtime.aclose()
-
+    lifespan = partial(runtime_lifespan, config=config, runtime_factory=runtime_factory)
     app = FastAPI(title="AstraOps Web", version=__version__, lifespan=lifespan)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=WEB_ALLOWED_HOSTS)
 
     @app.middleware("http")
     async def enforce_local_access(request: Request, call_next) -> Response:
-        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+        if request.client is None or request.client.host not in WEB_LOCAL_PEERS:
             return APIError(403, "LOCAL_ONLY", "此服务仅接受本机访问。").response()
         if not request.url.path.startswith("/api/"):
             return await call_next(request)
         if request.method == "POST":
             origin = request.headers.get("origin")
             if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
-                return APIError(403, "CROSS_ORIGIN", "请从 Web 服务本身打开页面。").response()
+                return APIError(403, "CROSS_ORIGIN", "请通过前端站点的 API 代理访问。").response()
             if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
                 return APIError(415, "JSON_REQUIRED", "请提交 application/json 请求。").response()
         response = await call_next(request)
@@ -111,12 +77,6 @@ def create_app(
         return await health(request)
 
     app.include_router(router)
-    static = frontend_dir()
-    app.mount("/assets", StaticFiles(directory=static), name="assets")
-
-    @app.get("/", include_in_schema=False)
-    async def studio() -> FileResponse:
-        return FileResponse(static / "studio.html", headers={"Cache-Control": "no-cache"})
 
     return app
 

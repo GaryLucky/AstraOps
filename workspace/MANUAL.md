@@ -20,7 +20,7 @@ ingest_events → prepare_context → call_model → permission_gate → execute
                     extract_memory
 ```
 
-（节点名来自 `backend/agent/src/graphs/main_graph.py` 的 `add_node` 调用，共 8 个节点、6 条边。）
+（节点名来自 `../backend/app/agent/graphs/main_graph.py` 的 `add_node` 调用，共 8 个节点、6 条边。）
 
 一轮对话 = 这张图跑一遍到若干遍，直到产出 `allow / block / defer / achieved / failed / limit` 之一。
 
@@ -99,7 +99,7 @@ Task DAG 带**环检测**与**上游阻塞**校验；worktree 是真实 Git work
 工作流是**计划审批门禁**：`request_plan` 让子代理先交计划冻结，`review_plan` 批准后才允许完成。
 计划未审批的子代理会被 `_check_plan_gate` 拦下。
 
-### 3.5 随源码提供的技能（`backend/agent/skills/`）
+### 3.5 随源码提供的技能（`../backend/app/agent/skills/`）
 
 普通 wheel 也包含这组技能。若目标工作区已有 `skills/`，加载器优先使用该目录。
 

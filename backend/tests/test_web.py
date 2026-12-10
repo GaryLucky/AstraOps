@@ -1,17 +1,20 @@
 """Exercise the real FastAPI and LangGraph boundary with offline scripted models."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
 from threading import Event
+import time
 
 import pytest
 
 pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 
-from astraops.config import AstraConfig
-from astraops.host.runtime import AstraRuntime
-from astraops.infra.llm import ScriptedChatModel
+from backend.app.agent.config import AstraConfig
+from backend.app.agent.host import AstraRuntime
+from backend.app.infra.llm import ScriptedChatModel
 from backend.app.main import create_app
 
 API = "/api/v1"
@@ -38,16 +41,54 @@ def new_thread(client):
     return data["thread_id"]
 
 
-def test_web_serves_frontend_and_reports_missing_setup(tmp_path):
+def test_web_consumes_late_teammate_mail_after_an_allow_turn(tmp_path):
+    settings = AstraConfig(workspace=tmp_path, api_key="test")
+    with client_for(settings, AIMessage(content="Lead turn complete"), AIMessage(content="Late reply received")) as client:
+        thread_id = new_thread(client)
+        other_thread = new_thread(client)
+        first = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "Check the status"})
+        assert first.json()["session"]["status"] == "allow"
+        assert not first.json()["session"]["team_sync"]
+
+        service = client.app.state.chat
+        client.portal.call(service.set_worker_paused, True)
+        service.runtime.bus.mailbox.send(
+            "checker", "lead", "Late update", metadata={"thread_id": thread_id, "worker_instance": "test-worker"},
+        )
+        route = f"{API}/sessions/detail"
+        pending = client.get(route, params={"thread_id": thread_id}).json()
+        assert pending["status"] == "allow" and pending["team_sync"]
+        assert not client.get(route, params={"thread_id": other_thread}).json()["team_sync"]
+        client.portal.call(service.set_worker_paused, False)
+
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            response = client.get(route, params={"thread_id": thread_id})
+            if response.status_code == 200:
+                session = response.json()
+                if session["messages"][-1]["content"] == "Late reply received":
+                    break
+            time.sleep(0.04)
+        else:
+            pytest.fail("Web worker did not consume the late teammate reply")
+
+        assert not session["team_sync"]
+        assert [msg["content"] for msg in session["messages"]] == [
+            "Check the status", "Lead turn complete", "Late reply received",
+        ]
+        assert not service.runtime.bus.ingress.has_pending(thread_id, kinds={"team.message"})
+
+
+def test_backend_serves_api_only_and_reports_missing_setup(tmp_path):
     with client_for(AstraConfig(workspace=tmp_path)) as client:
         assert client.get(f"{API}/health").json()["status"] == "setup_required"
         assert client.get(f"{API}/sessions").json()["code"] == "SETUP_REQUIRED"
-        assert "今天要处理什么" in client.get("/").text
-        for asset in ("studio.js", "studio.css", "api.js"):
-            assert client.get(f"/assets/{asset}").status_code == 200
+        assert client.get("/").status_code == 404
+        assert client.get("/assets/studio.js").status_code == 404
         assert client.get("/docs").status_code == 200
         paths = client.get("/openapi.json").json()["paths"]
         assert paths[f"{API}/chat/approval"]["post"]["responses"]["409"]
+        assert "application/x-ndjson" in paths[f"{API}/chat/stream"]["post"]["responses"]["200"]["content"]
         assert not (tmp_path / ".agent").exists()
 
 
@@ -74,6 +115,51 @@ def test_sessions_persist_and_chat_returns_a_checkpoint(tmp_path):
         assert restarted.get(f"{API}/sessions/detail", params={"thread_id": second}).json()["status"] == "idle"
 
 
+def test_streamed_chunks_match_the_saved_reply(tmp_path):
+    class ChunkedModel(ScriptedChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        async def astream(self, input, config=None, **kwargs):
+            yield AIMessageChunk(content="## 进度\n")
+            yield AIMessageChunk(content="**完成**")
+
+    def runtime(settings):
+        return AstraRuntime(settings, worker_model=ChunkedModel())
+
+    app = create_app(AstraConfig(workspace=tmp_path, api_key="test"), runtime_factory=runtime)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        thread_id = new_thread(client)
+        payload = {"thread_id": thread_id, "prompt": "Show progress"}
+        with client.stream("POST", f"{API}/chat/stream", json=payload) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "application/x-ndjson"
+            frames = [json.loads(line) for line in response.iter_lines() if line]
+        assert [frame for frame in frames[:-1] if frame["type"] != "activity"] == [
+            {"type": "start", "turn": 1},
+            {"type": "delta", "text": "## 进度\n"},
+            {"type": "delta", "text": "**完成**"},
+        ]
+        saved = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id}).json()
+        assert frames[-1]["type"] == "result"
+        assert frames[-1]["data"]["session"] == saved
+        live_kinds = [frame["event"]["kind"] for frame in frames if frame["type"] == "activity"]
+        assert live_kinds == ["context", "model_start", "model_result", "turn_end"]
+        assert frames[1]["event"]["kind"] == "model_start"
+        assert saved["activity"][0]["message_index"] == 0
+        assert [event["kind"] for event in saved["activity"][0]["events"]] == live_kinds
+        assert saved["messages"] == [
+            {"role": "user", "content": "Show progress"},
+            {"role": "assistant", "content": "## 进度\n**完成**"},
+        ]
+        invalid = client.post(f"{API}/chat/stream", json={**payload, "prompt": "/new"})
+        assert json.loads(invalid.content)["code"] == "INVALID_REQUEST"
+        again = client.post(f"{API}/chat", json=payload).json()["session"]
+        assert [turn["message_index"] for turn in again["activity"]] == [0, 2]
+        other = new_thread(client)
+        assert client.get(f"{API}/sessions/detail", params={"thread_id": other}).json()["activity"] == []
+
+
 def test_web_approvals_keep_stale_decisions_from_reaching_next_tool(tmp_path):
     requests = AIMessage(content="", tool_calls=[
         {"name": "bash", "id": "one", "args": {"command": "echo first"}},
@@ -86,6 +172,7 @@ def test_web_approvals_keep_stale_decisions_from_reaching_next_tool(tmp_path):
         result = client.post(f"{API}/chat", json=chat).json()
         first = result["session"]["pending_approval"]
         assert first["args"]["command"] == "echo first"
+        assert result["session"]["activity"][0]["events"][-1]["kind"] == "approval_wait"
         assert client.post(f"{API}/chat", json=chat).json()["code"] == "APPROVAL_REQUIRED"
     with client_for(settings, AIMessage(content="Finished")) as restarted:
         decision = {"thread_id": thread_id, "interrupt_id": first["id"], "approved": False}
@@ -95,9 +182,63 @@ def test_web_approvals_keep_stale_decisions_from_reaching_next_tool(tmp_path):
         assert second["args"]["command"] == "echo second"
         assert restarted.post(f"{API}/chat/approval", json=decision).json()["code"] == "STALE_APPROVAL"
         decision.update(interrupt_id=second["id"], approved=True)
-        done = restarted.post(f"{API}/chat/approval", json=decision).json()
+        response = restarted.post(f"{API}/chat/approval/stream", json=decision)
+        events = [json.loads(line) for line in response.iter_lines() if line]
+        assert {"type": "delta", "text": "Finished"} in events
+        activity_frames = [frame["event"] for frame in events if frame["type"] == "activity"]
+        assert [event["kind"] for event in activity_frames[:3]] == ["approval_allow", "tool_start", "tool_result"]
+        assert "echo second" not in json.dumps(activity_frames)
+        assert events[-1]["type"] == "result"
+        done = events[-1]["data"]
         assert done["outcome"]["reply_text"] == "Finished"
         assert done["session"]["pending_approval"] is None
+        assert [turn["message_index"] for turn in done["session"]["activity"]] == [0]
+        kinds = [event["kind"] for event in done["session"]["activity"][0]["events"]]
+        assert kinds.count("approval_wait") == 2
+        assert kinds.index("approval_reject") < kinds.index("approval_allow") < kinds.index("tool_start")
+
+
+def test_todo_plan_streams_and_stays_with_its_request_after_approval_and_restart(tmp_path):
+    initial = [
+        {"content": "Inspect inputs", "status": "in_progress"},
+        {"content": "Verify result", "status": "pending"},
+    ]
+    completed = [{**item, "status": "completed"} for item in initial]
+
+    def plan_update(items, call_id):
+        return AIMessage(content="", tool_calls=[
+            {"name": "todo_write", "id": call_id, "args": {"todos": items}},
+        ])
+
+    approval_request = AIMessage(content="", tool_calls=[
+        {"name": "bash", "id": "approve", "args": {"command": "echo plan-test"}},
+    ])
+    settings = AstraConfig(workspace=tmp_path, api_key="test")
+    with client_for(settings, plan_update(initial, "plan-start"), approval_request) as client:
+        thread_id = new_thread(client)
+        response = client.post(f"{API}/chat/stream", json={"thread_id": thread_id, "prompt": "Check the plan"})
+        frames = [json.loads(line) for line in response.iter_lines() if line]
+        assert [frame["items"] for frame in frames if frame["type"] == "plan"] == [initial]
+        session = frames[-1]["data"]["session"]
+        assert session["plans"] == [{"message_index": 0, "items": initial}]
+        pending = session["pending_approval"]
+
+    with client_for(settings, plan_update(completed, "plan-finish"), AIMessage(content="Verified"),
+                    AIMessage(content="Hello")) as client:
+        detail = f"{API}/sessions/detail"
+        restored = client.get(detail, params={"thread_id": thread_id}).json()
+        assert restored["plans"] == session["plans"]
+        decision = {"thread_id": thread_id, "interrupt_id": pending["id"], "approved": True}
+        response = client.post(f"{API}/chat/approval/stream", json=decision)
+        frames = [json.loads(line) for line in response.iter_lines() if line]
+        assert [frame["items"] for frame in frames if frame["type"] == "plan"] == [completed]
+        assert frames[-1]["data"]["session"]["plans"] == [{"message_index": 0, "items": completed}]
+        assert frames[-1]["data"]["session"]["activity"][0]["message_index"] == 0
+
+        plain = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "Hello"})
+        assert plain.json()["session"]["plans"] == [{"message_index": 0, "items": completed}]
+        other_thread = new_thread(client)
+        assert client.get(detail, params={"thread_id": other_thread}).json()["plans"] == []
 
 
 def test_validation_and_web_request_boundaries(tmp_path):
@@ -162,4 +303,165 @@ def test_deferred_turn_resumes_only_when_an_event_is_ready(tmp_path):
         resumed = client.post(f"{API}/chat/poll", json={"thread_id": thread_id}).json()
         assert resumed["session"]["status"] == "achieved"
         assert resumed["outcome"]["reply_text"] == "Check complete"
+        assert [message["content"] for message in resumed["session"]["messages"] if message["role"] == "user"] == [
+            "Complete the check",
+        ]
+        assert any(message.content == "The background check completed." for message in worker.calls[-1])
         assert client.post(f"{API}/chat/poll", json={"thread_id": thread_id}).json()["outcome"] is None
+
+
+def test_scheduled_cron_runs_autonomously_in_web_background_without_swallowing(tmp_path):
+    worker = ScriptedChatModel(responses=[
+        AIMessage(content="Initial reply"),
+        AIMessage(content="User follow-up reply"),
+        AIMessage(content="", tool_calls=[
+            {"name": "write_file", "id": "cron_w1", "args": {"path": "scheduled_done.txt", "content": "ok"}},
+        ]),
+        AIMessage(content="Scheduled task completed."),
+    ])
+    settings = AstraConfig(workspace=tmp_path, api_key="test")
+    app = create_app(
+        settings,
+        runtime_factory=lambda cfg: AstraRuntime(cfg, worker_model=worker, shell_approval="always"),
+    )
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        thread_id = new_thread(client)
+        first = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "Start session"}).json()
+        assert first["session"]["status"] == "allow"
+
+        # Register a one-shot scheduled job targeting this web session
+        service = app.state.chat
+        job = service.runtime.cron.schedule(
+            "51 20 10 12 *", "Create scheduled_done.txt", recurring=False, thread_id=thread_id,
+        )
+        detail_before = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id}).json()
+        assert detail_before["scheduled_jobs"] == 1
+
+        # Pause background worker briefly to prove a concurrent user prompt does NOT swallow cron.fired
+        service.set_worker_paused(True)
+        service.runtime.cron.tick(datetime(2026, 12, 10, 20, 51))
+        assert service.runtime.bus.ingress.has_pending(thread_id, kinds={"cron.fired"})
+
+        followup = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "Quick question"}).json()
+        assert followup["outcome"]["reply_text"] == "User follow-up reply"
+        # The due cron job remained isolated in IngressBus instead of piggybacking onto user chat!
+        assert service.runtime.bus.ingress.has_pending(thread_id, kinds={"cron.fired"})
+
+        # Resume autonomous background worker (no client /chat/poll call!)
+        service.set_worker_paused(False)
+        deadline = time.monotonic() + 4.0
+        final_session = None
+        while time.monotonic() < deadline:
+            resp = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id})
+            if resp.status_code == 200:
+                body = resp.json()
+                if body["message_count"] >= 6:
+                    final_session = body
+                    break
+            time.sleep(0.05)
+
+        assert final_session is not None
+        assert (tmp_path / "scheduled_done.txt").read_text(encoding="utf-8") == "ok"
+        assert final_session["scheduled_jobs"] == 0
+        assert final_session["messages"][-2] == {
+            "role": "user",
+            "content": f"[Scheduled ({job.id})] Create scheduled_done.txt",
+        }
+        assert final_session["messages"][-1] == {
+            "role": "assistant",
+            "content": "Scheduled task completed.",
+        }
+        # Cron turn activity is anchored to its own visible scheduled message index (index 4)
+        activity_by_idx = {turn["message_index"]: turn["events"] for turn in final_session["activity"]}
+        assert 4 in activity_by_idx
+        assert any(ev["kind"] == "tool_result" and ev["tool"] == "write_file" for ev in activity_by_idx[4])
+
+
+def test_scheduled_cron_respects_web_shell_approval_and_resumes_after_decision(tmp_path):
+    worker = ScriptedChatModel(responses=[
+        AIMessage(content="", tool_calls=[
+            {"name": "bash", "id": "cron_sh1", "args": {"command": "echo renamed"}},
+        ]),
+        AIMessage(content="Shell task approved and finished."),
+    ])
+    settings = AstraConfig(workspace=tmp_path, api_key="test")
+    app = create_app(
+        settings,
+        runtime_factory=lambda cfg: AstraRuntime(cfg, worker_model=worker, shell_approval="always"),
+    )
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        thread_id = new_thread(client)
+        service = app.state.chat
+        job = service.runtime.cron.schedule(
+            "52 20 10 12 *", "Run shell rename", recurring=False, thread_id=thread_id,
+        )
+        service.runtime.cron.tick(datetime(2026, 12, 10, 20, 52))
+
+        # Wait for background loop to pause cleanly at permission_gate interrupt
+        deadline = time.monotonic() + 4.0
+        paused = None
+        while time.monotonic() < deadline:
+            resp = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id})
+            if resp.status_code == 200 and resp.json()["pending_approval"] is not None:
+                paused = resp.json()
+                break
+            time.sleep(0.05)
+
+        assert paused is not None
+        assert paused["status"] == "interrupted"
+        assert paused["pending_approval"]["tool"] == "bash"
+        assert paused["scheduled_jobs"] == 0
+        assert paused["messages"] == [
+            {"role": "user", "content": f"[Scheduled ({job.id})] Run shell rename"},
+        ]
+        assert paused["activity"][0]["message_index"] == 0
+        assert paused["activity"][0]["events"][-1]["kind"] == "approval_wait"
+
+        resumed = client.post(f"{API}/chat/approval", json={
+            "thread_id": thread_id,
+            "interrupt_id": paused["pending_approval"]["id"],
+            "approved": True,
+        }).json()
+        assert resumed["session"]["status"] == "allow"
+        assert resumed["session"]["pending_approval"] is None
+        assert resumed["outcome"]["reply_text"] == "Shell task approved and finished."
+
+
+def test_web_approval_surfaces_model_intent_and_strips_it_from_args(tmp_path):
+    from backend.app.core.runtime import CONFIRM_TOOLS
+
+    worker = ScriptedChatModel(responses=[
+        AIMessage(content="", tool_calls=[{
+            "name": "bash",
+            "id": "intent_web_1",
+            "args": {
+                "command": "echo backup",
+                "intent": "将罗佳伟.md备份后再执行重命名操作",
+            },
+        }]),
+        AIMessage(content="Backup completed."),
+    ])
+    settings = AstraConfig(workspace=tmp_path, api_key="test")
+
+    def factory(cfg):
+        rt = AstraRuntime(cfg, worker_model=worker, shell_approval="always")
+        rt.policy.require_confirmation(*CONFIRM_TOOLS)
+        return rt
+
+    app = create_app(settings, runtime_factory=factory)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        thread_id = new_thread(client)
+        paused = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "Backup file"}).json()
+        approval = paused["session"]["pending_approval"]
+        assert approval is not None
+        assert approval["tool"] == "bash"
+        assert approval["intent"] == "将罗佳伟.md备份后再执行重命名操作"
+        assert approval["args"] == {"command": "echo backup"}
+
+        done = client.post(f"{API}/chat/approval", json={
+            "thread_id": thread_id,
+            "interrupt_id": approval["id"],
+            "approved": True,
+        }).json()
+        assert done["session"]["status"] == "allow"
+        assert done["outcome"]["reply_text"] == "Backup completed."

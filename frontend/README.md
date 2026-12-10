@@ -1,8 +1,8 @@
 # AstraOps Web Console (`frontend/`)
 
-本目录为 **AstraOps**（1 基座 + 13 子引擎 LangChain/LangGraph 运行时）的纯静态 HTML 前端控制台，**零外部 CDN 依赖、零构建步骤、对 `backend/` 零侵入修改**。
+本目录包含 [FastAPI 工作台 v0.1](#fastapi-工作台-v01) 和可离线使用的本地文件控制台。两者均使用静态 HTML、CSS 和 JavaScript，无需前端构建。
 
-## 启动方式
+## 本地文件控制台
 
 ### 方式 1：直接双击打开（支持 `file://` 离线运行）
 直接在资源管理器或浏览器中打开 `frontend/index.html`，无需任何本地服务器即可体验完整界面与沙箱演示，也可直接点击顶部 **「📂 绑定本地 Workspace」** 选择 `AstraOps/workspace` 目录加载真实数据。
@@ -20,7 +20,15 @@ python -m http.server 5173
   - 自动解析 `.tasks/task_*.json`、`.scheduled_tasks.json`、`.mailboxes/*.jsonl`；
   - **支持 1.8 秒自动轮询刷新**——一边在终端运行 `python main.py`，一边在浏览器实时观测调用链瀑布流与记忆更新！
 
-## 预留 Backend HTTP API 契约（供后续后端接入 FastAPI）
+## FastAPI 工作台 v0.1
 
-切换顶部 **「🔌 Backend API」** 模式后，前端默认请求：
-- `POST /api/chat`：请求体 `{ "thread_id": "default", "prompt": "..." }`，返回 `TurnOutcome` JSON（`status`, `reply_text`, `tokens`, `turns`, `pending_interrupts`）。
+在仓库根目录安装 Web 依赖并启动本机服务。下面的安装命令包含 DeepSeek 适配器，使用其他模型时安装对应的可选依赖。
+
+```powershell
+python -m pip install -e ".[web,deepseek]"
+python -m uvicorn astraops_web.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers
+```
+
+打开 [AstraOps 工作台](http://127.0.0.1:8765/)，可新建会话、查看已保存的对话、发送消息和处理工具审批。网页使用后端提供的同源 API，无需前端构建步骤。模型配置沿用仓库根目录的 `.env`。源码启动默认打开 `workspace/`，可用环境变量 `ASTRAOPS_WEB_WORKSPACE` 指定其他工作区。若 CLI 已占用目标工作区，关闭该 CLI 或为 Web 选择独立工作区。
+
+[接口契约](../backend/API-v0.1.md) · [本机交互文档](http://127.0.0.1:8765/docs)

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AstraOps · 工作台</title>
+  <link rel="stylesheet" href="/assets/studio.css">
+  <script type="module" src="/assets/studio.js"></script>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <aside class="sidebar" id="sidebar" aria-label="会话导航">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">✦</span>
+        <span><strong>AstraOps</strong><small>工作台</small></span>
+      </div>
+      <button class="new-session" id="new-session" type="button" disabled><span aria-hidden="true">＋</span> 新建会话</button>
+      <div class="rail-heading"><h2>会话</h2><button id="refresh" class="icon-button" title="刷新会话" aria-label="刷新会话">↻</button></div>
+      <nav id="sessions" class="sessions" aria-label="已保存会话"></nav>
+      <a class="offline" href="/assets/index.html">↗  本地文件控制台</a>
+    </aside>
+    <main class="workbench">
+      <header class="topbar">
+        <button id="toggle-sidebar" class="icon-button sidebar-toggle" aria-label="切换会话导航" aria-controls="sidebar" aria-expanded="true">☰</button>
+        <div class="breadcrumbs"><span>工作区</span><span aria-hidden="true">/</span><strong id="workspace">本地</strong></div>
+        <div class="connection"><i id="connection-dot" aria-hidden="true"></i><span id="connection">正在连接</span></div>
+        <a href="/docs" class="docs">接口文档 ↗</a>
+      </header>
+      <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+      <section id="conversation" class="conversation" aria-label="对话">
+        <div id="empty" class="empty">
+          <span class="empty-mark" aria-hidden="true">✦</span>
+          <h1>今天要处理什么？</h1>
+          <p>在当前工作区提问、排查问题或设置一个可验证的目标。</p>
+          <div class="examples" aria-label="示例提示词">
+            <button type="button" data-prompt="概览当前工作区，告诉我有哪些文件和任务。"><strong>概览工作区</strong><span>了解目录和当前任务 →</span></button>
+            <button type="button" data-prompt="帮我梳理这个项目的测试入口，并列出验证步骤。"><strong>检查测试入口</strong><span>整理可执行的验证步骤 →</span></button>
+          </div>
+        </div>
+        <div id="messages" class="messages" hidden></div>
+      </section>
+      <div class="input-area">
+        <section id="approval" class="approval" aria-labelledby="approval-title" hidden>
+          <h2 id="approval-title">工具审批</h2>
+          <p id="approval-reason"></p>
+          <pre id="approval-args"></pre>
+          <div class="actions">
+            <button id="deny" type="button">拒绝</button>
+            <button id="approve" class="accent" type="button">批准</button>
+          </div>
+        </section>
+        <form id="composer" class="composer">
+          <label class="sr-only" for="prompt">消息</label>
+          <textarea id="prompt" rows="3" maxlength="16000" placeholder="输入请求，或用 /goal 设置目标…" disabled></textarea>
+          <div class="composer-footer">
+            <span id="model">—</span>
+            <button class="accent" id="send" type="submit" disabled>发送 <span aria-hidden="true">↑</span></button>
+          </div>
+        </form>
+        <div class="shortcuts"><span>Enter 发送 · Shift + Enter 换行</span><span id="turn-status"></span></div>
+      </div>
+    </main>
+    <aside class="inspector" aria-label="会话详情">
+      <h2>会话详情</h2>
+      <dl>
+        <div><dt>当前会话</dt><dd id="detail-title">—</dd></div>
+        <div><dt>状态</dt><dd id="detail-status">—</dd></div>
+        <div><dt>消息</dt><dd id="detail-messages">—</dd></div>
+        <div><dt>Tokens</dt><dd id="detail-tokens">—</dd></div>
+        <div><dt>活动目标</dt><dd id="detail-goal">—</dd></div>
+      </dl>
+      <span class="version" id="version">v0.1</span>
+    </aside>
+  </div>
+</body>
+</html>

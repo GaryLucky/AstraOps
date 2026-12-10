@@ -1,5 +1,7 @@
 # AstraOps
 
+Web v0.1 提供同源 FastAPI 工作台。启动方式见 [前端说明](frontend/README.md#fastapi-工作台-v01)，API 约定见 [接口契约](backend/API-v0.1.md)。
+
 基于 **LangChain 1.x + LangGraph 1.x** 重构的 **13 子引擎模块化自治 Agent 运行时**（脱胎于 `aitrace` 四大引擎解耦方案）。
 
 ## 架构概览：1 个基座 + 13 个独立子引擎

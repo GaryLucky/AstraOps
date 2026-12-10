@@ -25,13 +25,14 @@ dependencies = [
 openai = ["langchain-openai>=1.0.0"]
 deepseek = ["langchain-deepseek>=1.0.0"]
 anthropic = ["anthropic>=0.40.0"]
-dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0"]
+web = ["fastapi>=0.115", "uvicorn>=0.34"]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0", "httpx>=0.27"]
 
 [project.scripts]
 astraops = "astraops.host.cli:main_sync"
 
 [tool.setuptools]
-package-dir = { astraops = "backend/agent/src", "astraops._bundled_skills" = "backend/agent/skills" }
+package-dir = { astraops = "backend/agent/src", "astraops._bundled_skills" = "backend/agent/skills", astraops_web = "backend/app", "astraops_web._frontend" = "frontend" }
 packages = [
     "astraops",
     "astraops._bundled_skills",
@@ -49,12 +50,18 @@ packages = [
     "astraops.host",
     "astraops.infra",
     "astraops.tools",
+    "astraops_web",
+    "astraops_web.core",
+    "astraops_web.modules",
+    "astraops_web.modules.chat",
+    "astraops_web._frontend",
 ]
 
 [tool.setuptools.package-data]
 "astraops._bundled_skills" = ["*/SKILL.md", "*/references/*.md", "*/references/*.py", "*/scripts/*.py"]
+"astraops_web._frontend" = ["*.html", "*.css", "*.js"]
 
 [tool.pytest.ini_options]
-testpaths = ["backend/agent/tests"]
+testpaths = ["backend/agent/tests", "backend/tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

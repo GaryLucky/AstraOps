@@ -10,7 +10,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.types import Command
+from langgraph.types import Command, StateSnapshot
 
 from astraops.config import AstraConfig, build_chat_model
 from astraops.engines.background import BackgroundEngine
@@ -241,8 +241,17 @@ class AstraRuntime:
             "recursion_limit": max(150, self.config.max_turns * 6),
         }
 
+    async def session_snapshot(self, thread_id: str | None = None) -> StateSnapshot:
+        return await self.graph.aget_state(self._run_config(thread_id))
+
+    async def initialize_session(self, thread_id: str) -> None:
+        """Save an idle session without invoking the model or executing graph nodes."""
+        await self.graph.aupdate_state(
+            self._run_config(thread_id), {"status": "idle"}, as_node="extract_memory",
+        )
+
     async def get_state_values(self, thread_id: str | None = None) -> dict[str, Any]:
-        snap = await self.graph.aget_state(self._run_config(thread_id))
+        snap = await self.session_snapshot(thread_id)
         return dict(snap.values or {})
 
     def list_thread_ids(self) -> list[str]:

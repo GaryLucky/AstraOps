@@ -18,6 +18,7 @@ dependencies = [
     "pydantic-settings>=2.0.0",
     "python-dotenv>=1.0.0",
     "PyYAML>=6.0",
+    "rich>=13.7.0",
 ]
 
 [project.optional-dependencies]
@@ -29,11 +30,31 @@ dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0"]
 [project.scripts]
 astraops = "astraops.host.cli:main_sync"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+package-dir = { astraops = "backend/agent/src", "astraops._bundled_skills" = "backend/agent/skills" }
+packages = [
+    "astraops",
+    "astraops._bundled_skills",
+    "astraops.engines",
+    "astraops.engines.background",
+    "astraops.engines.bus",
+    "astraops.engines.compaction",
+    "astraops.engines.cron",
+    "astraops.engines.hooks_policy",
+    "astraops.engines.mcp",
+    "astraops.engines.memory",
+    "astraops.engines.skills",
+    "astraops.engines.task_worktree",
+    "astraops.graphs",
+    "astraops.host",
+    "astraops.infra",
+    "astraops.tools",
+]
+
+[tool.setuptools.package-data]
+"astraops._bundled_skills" = ["*/SKILL.md", "*/references/*.md", "*/references/*.py", "*/scripts/*.py"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]
+testpaths = ["backend/agent/tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

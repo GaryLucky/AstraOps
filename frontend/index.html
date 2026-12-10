@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AstraOps Studio — 13-Engine LangGraph Control Console</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">✦</div>
+        <span class="brand-title">AstraOps</span>
+        <span class="brand-sub">LangGraph 1.x · 13-Engine Runtime</span>
+      </div>
+
+      <div class="topbar-center" role="tablist" aria-label="数据源模式">
+        <button type="button" class="mode-btn active" data-mode="sandbox" id="btnModeSandbox">
+          ⚡ 交互沙箱演示
+        </button>
+        <button type="button" class="mode-btn" data-mode="workspace" id="btnBindWorkspace">
+          📂 绑定本地 Workspace
+        </button>
+        <button type="button" class="mode-btn" data-mode="api" id="btnModeApi">
+          🔌 Backend API
+        </button>
+        <input type="file" id="fallbackDirInput" webkitdirectory directory multiple hidden />
+      </div>
+
+      <div class="topbar-right">
+        <div class="metric-chip" id="liveWatchBadge" style="display: none;">
+          <span class="status-dot running"></span>
+          <span id="liveWatchText">监听 workspace (1.5s)</span>
+        </div>
+        <div class="metric-chip">
+          <span class="status-dot" id="runtimeStatusDot"></span>
+          <span class="mono" id="topModelName">deepseek-chat</span>
+        </div>
+        <div class="metric-chip mono">
+          Tokens: <strong id="topTokenCount">0</strong>
+        </div>
+        <button type="button" class="btn" id="btnToggleInspector" title="收起/展开右侧追踪面板">
+          面板 ▤
+        </button>
+        <button type="button" class="btn" id="btnToggleTheme" title="切换深色/浅色主题">
+          ☀ / ☾
+        </button>
+      </div>
+    </header>
+
+    <!-- 3-Column Mission Control Grid -->
+    <div class="workspace-grid" id="workspaceGrid">
+      <!-- Left Sidebar: Views, Active Goal, Durable Sessions -->
+      <aside class="sidebar">
+        <div>
+          <div class="side-section-title">
+            <span>13-Engine 视图导航</span>
+          </div>
+          <div class="nav-list" id="mainNavList">
+            <button type="button" class="nav-item active" data-view="chat">
+              <span>💬 会话与流式终端</span>
+              <span class="nav-badge" id="badgeMsgCount">0</span>
+            </button>
+            <button type="button" class="nav-item" data-view="graph">
+              <span>🕸️ LangGraph 主图拓扑</span>
+              <span class="nav-badge">8 Nodes</span>
+            </button>
+            <button type="button" class="nav-item" data-view="workflow">
+              <span>🔀 Workflow 扇出编排</span>
+              <span class="nav-badge" id="badgeWfCount">Send</span>
+            </button>
+            <button type="button" class="nav-item" data-view="tasks">
+              <span>📋 Task DAG & Worktree</span>
+              <span class="nav-badge" id="badgeTaskCount">0</span>
+            </button>
+            <button type="button" class="nav-item" data-view="memory">
+              <span>🧠 长期记忆 & 5 级压缩</span>
+              <span class="nav-badge" id="badgeMemCount">0</span>
+            </button>
+            <button type="button" class="nav-item" data-view="services">
+              <span>🔌 MCP · Cron · Skills</span>
+              <span class="nav-badge" id="badgeSvcCount">4</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Goal Engine (#4) Card -->
+        <div>
+          <div class="side-section-title">
+            <span>Goal 独立裁判 (#4)</span>
+          </div>
+          <div class="goal-card">
+            <div class="goal-card-head">
+              <span style="font-size: 12px; font-weight: 600;">验收条件</span>
+              <span class="badge idle" id="goalBadge">NO GOAL</span>
+            </div>
+            <div class="goal-condition-text" id="goalConditionText">
+              未设置活跃目标（点击下方按钮或在输入框使用 /goal 设置可验证条件）
+            </div>
+            <div class="goal-card-actions">
+              <button type="button" class="btn btn-primary" id="btnOpenGoalModal" style="flex: 1; justify-content: center;">
+                🎯 设置 /goal
+              </button>
+              <button type="button" class="btn" id="btnClearGoal">清除</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Durable Sessions (SQLite Checkpointer) -->
+        <div style="flex: 1; display: flex; flex-direction: column; min-height: 150px;">
+          <div class="side-section-title">
+            <span>持久化会话 (threads)</span>
+            <button type="button" class="btn" id="btnNewSession" style="padding: 2px 7px; font-size: 11px;">+ 新建</button>
+          </div>
+          <div class="session-list" id="sessionList"></div>
+        </div>
+      </aside>
+
+      <!-- Center Stage -->
+      <main class="center-stage">
+        <!-- View 1: Chat & Live Markdown Stream -->
+        <section class="view-pane active" id="view-chat">
+          <div class="chat-scroll" id="chatScroll"></div>
+
+          <div class="composer-area">
+            <div class="composer-inner">
+              <div class="quick-chips">
+                <button type="button" class="chip-btn" data-prompt="/goal 创建 calc.py 实现四则运算并用 pytest 验证 exit_code=0">
+                  🎯 示例：/goal 闭环验收
+                </button>
+                <button type="button" class="chip-btn" data-prompt="触发高危命令审批：删除临时构建缓存 rm -rf build_tmp/">
+                  🛡 示例：LangGraph interrupt() 审批
+                </button>
+                <button type="button" class="chip-btn" data-prompt="调用 Workflow(review-changes) 对 SQL 拼接代码执行 4 维度并发审查">
+                  🔀 示例：Workflow Send 并发审查
+                </button>
+                <button type="button" class="chip-btn" data-prompt="/status">
+                  ⚙ /status
+                </button>
+                <button type="button" class="chip-btn" id="chipStreamToggle">
+                  ✨ 流式输出: ON
+                </button>
+              </div>
+
+              <div class="composer-box">
+                <textarea
+                  id="composerInput"
+                  class="composer-input"
+                  rows="2"
+                  placeholder="输入任务指令，或输入 /goal <完成条件>、/status、/continue ... (Enter 发送，Shift+Enter 换行)"
+                ></textarea>
+                <button type="button" class="btn btn-primary" id="btnSendPrompt" style="padding: 8px 16px; font-weight: 600;">
+                  发送 ❯
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: LangGraph MainAgentGraph Topology -->
+        <section class="view-pane" id="view-graph">
+          <div class="full-view-scroll">
+            <div class="view-header">
+              <div>
+                <h2 style="font-size: 17px;">MainAgentGraph 状态图实时拓扑 (#13)</h2>
+                <p style="color: var(--text-secondary); font-size: 12.5px;">
+                  显式编排事件注入、5 级压缩、模型流式推理、interrupt() 权限门禁、独立 Goal 验收回环与记忆提炼
+                </p>
+              </div>
+              <button type="button" class="btn btn-primary" id="btnReplayGraphAnim">▶ 演示节点流转动画</button>
+            </div>
+
+            <div class="graph-canvas-card">
+              <svg viewBox="0 0 880 320" width="100%" height="310" id="langgraphSvg">
+                <defs>
+                  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+                  </marker>
+                </defs>
+                <!-- Edges -->
+                <line x1="65" y1="150" x2="115" y2="150" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)" />
+                <line x1="235" y1="150" x2="275" y2="150" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)" />
+                <line x1="405" y1="150" x2="445" y2="150" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)" />
+                <!-- call_model -> permission_gate -->
+                <path d="M 510 122 L 510 62 L 595 62" fill="none" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)" />
+                <!-- permission_gate -> execute_tools -->
+                <line x1="725" y1="62" x2="755" y2="62" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)" />
+                <!-- execute_tools -> ingest_events loop -->
+                <path d="M 815 34 L 815 14 L 175 14 L 175 120" fill="none" stroke="#38bdf8" stroke-dasharray="4 3" stroke-width="1.4" marker-end="url(#arrow)" />
+                <!-- call_model -> goal_evaluate -->
+                <path d="M 510 178 L 510 238 L 595 238" fill="none" stroke="#e879f9" stroke-width="1.5" marker-end="url(#arrow)" />
+                <!-- goal_evaluate -> block loop -->
+                <path d="M 660 266 L 660 298 L 175 298 L 175 180" fill="none" stroke="#fbbf24" stroke-dasharray="4 3" stroke-width="1.4" marker-end="url(#arrow)" />
+                <!-- goal_evaluate -> extract_memory -->
+                <line x1="725" y1="238" x2="755" y2="238" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow)" />
+
+                <!-- START -->
+                <circle cx="40" cy="150" r="22" fill="none" stroke="#38bdf8" stroke-width="1.6" />
+                <text x="40" y="154" text-anchor="middle" fill="#38bdf8" font-size="11" font-weight="700">START</text>
+
+                <!-- Nodes -->
+                <g class="lg-node" data-node="ingest_events" transform="translate(118, 122)">
+                  <rect width="116" height="56" rx="8" />
+                  <text x="58" y="24" text-anchor="middle">ingest_events</text>
+                  <text x="58" y="42" text-anchor="middle" class="node-sub">IngressBus 唤醒</text>
+                </g>
+
+                <g class="lg-node" data-node="prepare_context" transform="translate(278, 122)">
+                  <rect width="126" height="56" rx="8" />
+                  <text x="63" y="24" text-anchor="middle">prepare_context</text>
+                  <text x="63" y="42" text-anchor="middle" class="node-sub">5 级上下文压缩</text>
+                </g>
+
+                <g class="lg-node" data-node="call_model" transform="translate(448, 122)">
+                  <rect width="124" height="56" rx="8" />
+                  <text x="62" y="24" text-anchor="middle">call_model</text>
+                  <text x="62" y="42" text-anchor="middle" class="node-sub">astream + Fallback</text>
+                </g>
+
+                <g class="lg-node" data-node="permission_gate" transform="translate(598, 34)">
+                  <rect width="126" height="56" rx="8" />
+                  <text x="63" y="24" text-anchor="middle">permission_gate</text>
+                  <text x="63" y="42" text-anchor="middle" class="node-sub">策略 / interrupt()</text>
+                </g>
+
+                <g class="lg-node" data-node="execute_tools" transform="translate(758, 34)">
+                  <rect width="112" height="56" rx="8" />
+                  <text x="56" y="24" text-anchor="middle">execute_tools</text>
+                  <text x="56" y="42" text-anchor="middle" class="node-sub">28+ Tools & MCP</text>
+                </g>
+
+                <g class="lg-node" data-node="goal_evaluate" transform="translate(598, 210)">
+                  <rect width="126" height="56" rx="8" />
+                  <text x="63" y="24" text-anchor="middle">goal_evaluate</text>
+                  <text x="63" y="42" text-anchor="middle" class="node-sub">独立裁判 / defer</text>
+                </g>
+
+                <g class="lg-node" data-node="extract_memory" transform="translate(758, 210)">
+                  <rect width="112" height="56" rx="8" />
+                  <text x="56" y="24" text-anchor="middle">extract_memory</text>
+                  <text x="56" y="42" text-anchor="middle" class="node-sub">.memory + Store</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="cards-grid" id="engineOverviewCards"></div>
+          </div>
+        </section>
+
+        <!-- View 3: Workflow Send Subgraph Studio -->
+        <section class="view-pane" id="view-workflow">
+          <div class="full-view-scroll">
+            <div class="view-header">
+              <div>
+                <h2 style="font-size: 17px;">Workflow 编排引擎 — LangGraph Send 动态扇出 (#3)</h2>
+                <p style="color: var(--text-secondary); font-size: 12.5px;">
+                  受信任注册表 · 语义键 JSONL Journal 断点续跑 · Token 预算与并发信号量守卫
+                </p>
+              </div>
+              <button type="button" class="btn btn-primary" id="btnRunWorkflowDemo">▶ 运行 review-changes 扇出模拟</button>
+            </div>
+
+            <div class="engine-card" style="margin-bottom: 14px;">
+              <div class="engine-card-title">
+                <span>待审查代码变更 (args.changes)</span>
+                <span class="badge active">review-changes</span>
+              </div>
+              <textarea id="wfCodeInput" class="form-input mono" rows="4" style="width: 100%; font-size: 12px;">def load_user(user_id):
+    query = f"SELECT * FROM users WHERE id = {user_id}"
+    return db.execute(query).fetchone()</textarea>
+            </div>
+
+            <div class="cards-grid" id="workflowDimensionsGrid"></div>
+          </div>
+        </section>
+
+        <!-- View 4: Task DAG & Git Worktree -->
+        <section class="view-pane" id="view-tasks">
+          <div class="full-view-scroll">
+            <div class="view-header">
+              <div>
+                <h2 style="font-size: 17px;">Task DAG 任务依赖图 & Git Worktree 隔离 (#11 & #12)</h2>
+                <p style="color: var(--text-secondary); font-size: 12.5px;">
+                  跨进程文件锁 · 传递依赖环检测 · Teammate 独立工作区绑定 · EventBus 零 globals 解耦
+                </p>
+              </div>
+              <button type="button" class="btn btn-primary" id="btnAddDemoTask">+ 新增任务节点</button>
+            </div>
+            <div class="cards-grid" id="tasksGrid"></div>
+          </div>
+        </section>
+
+        <!-- View 5: Memory & 5-Tier Compaction -->
+        <section class="view-pane" id="view-memory">
+          <div class="full-view-scroll">
+            <div class="view-header">
+              <div>
+                <h2 style="font-size: 17px;">长期记忆 (.memory) & 5 级上下文压缩治理 (#2 & #7)</h2>
+                <p style="color: var(--text-secondary); font-size: 12.5px;">
+                  Markdown + Frontmatter 持久化 · 临时作用域过滤 · 桥接 LangGraph BaseStore
+                </p>
+              </div>
+              <div style="display: flex; gap: 6px;" id="memFilterBar">
+                <button type="button" class="btn active" data-memtype="all">全部</button>
+                <button type="button" class="btn" data-memtype="project">project</button>
+                <button type="button" class="btn" data-memtype="user">user</button>
+                <button type="button" class="btn" data-memtype="feedback">feedback</button>
+                <button type="button" class="btn" data-memtype="reference">reference</button>
+              </div>
+            </div>
+
+            <div class="engine-card" style="margin-bottom: 16px;">
+              <div class="engine-card-title">
+                <span>5 级上下文预算水位 (context_limit = 50,000 chars)</span>
+                <span class="mono" id="compactionUsageLabel">0 / 50,000 chars (0%)</span>
+              </div>
+              <div class="budget-meter">
+                <div class="budget-fill" id="compactionMeterFill" style="width: 12%;"></div>
+              </div>
+              <div style="font-size: 11.5px; color: var(--text-muted);">
+                Tier 1: 超大输出落盘 (.task_outputs) → Tier 2: Snip 裁剪 → Tier 3: Micro 旧工具结果折叠 → Tier 4: 比例拟合 → Tier 5: Transcript 归档 + LLM 摘要
+              </div>
+            </div>
+
+            <div class="cards-grid" id="memoryGrid"></div>
+          </div>
+        </section>
+
+        <!-- View 6: MCP, Cron, Skills & Workspace Docs -->
+        <section class="view-pane" id="view-services">
+          <div class="full-view-scroll">
+            <div class="view-header">
+              <div>
+                <h2 style="font-size: 17px;">MCP 协议桥接 · Cron 定时调度 · Skills 技能包 (#5 · #6 · #9)</h2>
+                <p style="color: var(--text-secondary); font-size: 12.5px;">
+                  默认 confirm 白名单安全策略 · 5 字段 Cron 投递 IngressBus · 两阶段 SKILL.md 按需注入
+                </p>
+              </div>
+            </div>
+            <div class="cards-grid" id="servicesGrid"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right Telemetry Inspector: CallChain & AstraBus -->
+      <aside class="inspector" id="rightInspector">
+        <div class="inspector-tabs">
+          <button type="button" class="insp-tab active" data-itab="callchain">调用链追踪</button>
+          <button type="button" class="insp-tab" data-itab="bus">AstraBus 总线</button>
+          <button type="button" class="insp-tab" data-itab="payload">事件详情</button>
+        </div>
+
+        <div class="inspector-body" id="itab-callchain">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <span style="font-size: 11px; color: var(--text-muted);">实时节点瀑布流 (点击查看详情)</span>
+            <button type="button" class="btn" id="btnClearTrace" style="padding: 2px 7px; font-size: 11px;">清空</button>
+          </div>
+          <div class="trace-tree" id="callchainList"></div>
+        </div>
+
+        <div class="inspector-body" id="itab-bus" style="display: none;">
+          <div style="display: flex; gap: 4px; margin-bottom: 10px;">
+            <span class="badge active">EventBus</span>
+            <span class="badge block">IngressBus (ack/nack)</span>
+            <span class="badge allow">MailboxBus</span>
+          </div>
+          <div class="trace-tree" id="busChannelList"></div>
+        </div>
+
+        <div class="inspector-body" id="itab-payload" style="display: none;">
+          <div style="font-size: 11.5px; color: var(--text-muted); margin-bottom: 6px;">选中事件原始 JSON 载荷：</div>
+          <pre class="md-pre" id="payloadViewer" style="background: var(--bg-elevated); border-radius: 8px; border: 1px solid var(--border-subtle); white-space: pre-wrap;">点击左侧任意一条调用链或总线事件查看完整 JSON 数据</pre>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Goal Modal -->
+  <div class="modal-backdrop" id="goalModal">
+    <div class="modal-box">
+      <h3 style="font-size: 15px; margin-bottom: 4px;">🎯 设置独立验收目标 (/goal)</h3>
+      <p style="font-size: 12px; color: var(--text-secondary);">
+        主模型停止调用工具时，独立无工具裁判将根据对话中的真实命令结果与退出码核验是否达标。
+      </p>
+      <div class="form-field">
+        <label style="font-size: 12px; color: var(--text-secondary);">可检查的完成条件</label>
+        <textarea id="goalModalInput" class="form-input" rows="3" placeholder="例如：修复登录模块，运行 pytest 得到 exit_code=0，并汇报修改的文件"></textarea>
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button type="button" class="btn" id="btnCancelGoalModal">取消</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmGoalModal">设定并执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- API Endpoint Modal -->
+  <div class="modal-backdrop" id="apiModal">
+    <div class="modal-box">
+      <h3 style="font-size: 15px; margin-bottom: 4px;">🔌 配置 Backend HTTP/SSE 接口地址</h3>
+      <p style="font-size: 12px; color: var(--text-secondary);">
+        当前遵循“不改动后端代码”约束；未来后端挂载 FastAPI/SSE 服务后，填写地址即可直连真实运行时（当前亦可直接用「📂 绑定本地 Workspace」零后端改动实时监听 CLI 数据）。
+      </p>
+      <div class="form-field">
+        <label style="font-size: 12px; color: var(--text-secondary);">API Base URL</label>
+        <input type="text" id="apiBaseInput" class="form-input mono" value="http://127.0.0.1:8000" />
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button type="button" class="btn" id="btnCancelApiModal">关闭</button>
+        <button type="button" class="btn btn-primary" id="btnSaveApiModal">保存并探测</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./markdown.js"></script>
+  <script src="./workspace_loader.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

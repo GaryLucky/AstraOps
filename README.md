@@ -12,17 +12,17 @@ Agent 调用 `todo_write` 时，对话会显示每个步骤的状态、完成数
 
 ![AstraOps 工作台展示执行计划、调用过程入口和会话详情](docs/images/workbench-plan.png)
 
-### 主 Agent 与子代理协作
+### 三层 Skills 配置中心
 
-这个示例把一场讨论拆成三轮：提出立场、从反方质疑、再回应并修正观点，最后汇总各轮结果。工作台把执行计划和调用过程放在同一轮对话里，便于回看 Agent 做了哪些步骤、调用了哪些工具。
+点击左下角「设置 · Skills」打开配置中心，可以查看内置、工作区和外部全局技能，预览技能源码，并新建自定义技能。保存后下一轮对话立即生效。
 
-![三轮子代理讨论的执行计划，以及调用过程入口](docs/images/subagent-collaboration.png)
+![AstraOps 三层 Skills 配置中心，展示技能列表、详情与源码预览](docs/images/skills-center.png)
 
-### 定时任务回到原会话
+### 数据库结构分析
 
-可以在对话中安排一次性或周期任务。任务到期后，后台将事件投递给对应会话，工作台会显示触发记录、调用过程和 Agent 回复。下图展示了一次两分钟后的问候。
+这个示例连接 Docker 中的 MySQL，分析 `news_app` 数据库的表结构、表间关系与索引设计，并生成 Mermaid ER 图、优化建议和数据库设计评分。工作台展示执行计划、工具调用记录和分析报告。
 
-![AstraOps 的一次性问候任务在原会话触发并显示回复](docs/images/scheduled-reply.png)
+![AstraOps 数据库分析任务，展示已完成的执行计划和 news_app 数据库分析报告](docs/images/database-analysis.png)
 
 ## 快速启动
 

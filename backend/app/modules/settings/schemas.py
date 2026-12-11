@@ -1,0 +1,86 @@
+"""Request and response schemas for Skills management endpoints."""
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, StrictBool
+
+from backend.app.agent.engines.skills import SkillListing, SkillRecord, SkillSource
+
+
+class SkillRoots(BaseModel):
+    builtin: str | None
+    workspace: str | None
+    global_dir: str | None
+
+    def to_public(self) -> dict[str, str | None]:
+        return {
+            "builtin": self.builtin,
+            "workspace": self.workspace,
+            "global": self.global_dir,
+        }
+
+
+class SkillListingItem(BaseModel):
+    name: str
+    description: str
+    source: SkillSource
+    path: str
+    editable: bool
+    effective: bool
+    shadowed_by: SkillSource | None = None
+
+    @classmethod
+    def from_listing(cls, item: SkillListing) -> SkillListingItem:
+        return cls(
+            name=item.name,
+            description=item.description,
+            source=item.source,
+            path=str(item.path),
+            editable=item.editable,
+            effective=item.effective,
+            shadowed_by=item.shadowed_by,
+        )
+
+
+class SkillDetailResponse(SkillListingItem):
+    body: str
+
+    @classmethod
+    def from_record_and_listing(cls, rec: SkillRecord, listing: SkillListing) -> SkillDetailResponse:
+        return cls(
+            name=rec.name,
+            description=rec.description,
+            body=rec.body,
+            source=rec.source,
+            path=str(rec.path),
+            editable=listing.editable,
+            effective=listing.effective,
+            shadowed_by=listing.shadowed_by,
+        )
+
+
+class SaveSkillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    name: str
+    description: str
+    body: str
+    overwrite: StrictBool = True
+
+
+class DeleteSkillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    name: str
+
+
+class CopySkillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    from_source: SkillSource
+    to_source: str
+    overwrite: StrictBool = False

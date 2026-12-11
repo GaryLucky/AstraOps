@@ -473,3 +473,124 @@ def test_web_approval_surfaces_model_intent_and_strips_it_from_args(tmp_path):
         }).json()
         assert done["session"]["status"] == "allow"
         assert done["outcome"]["reply_text"] == "Backup completed."
+
+
+def test_compaction_preserves_initial_session_title_and_hides_archive_summary(tmp_path):
+    from langchain_core.messages import HumanMessage
+    from backend.app.agent.engines.compaction import ARCHIVE_PREFIX
+
+    worker = ScriptedChatModel(responses=[
+        AIMessage(content="这是第一轮长回复：" + ("A" * 260)),
+        AIMessage(content="这是第二轮长回复：" + ("B" * 260)),
+        AIMessage(content="第三轮已完成清理。"),
+    ])
+    aux = ScriptedChatModel(responses=[
+        AIMessage(content="历史摘要：用户此前编写了俄罗斯方块并继续清理文件。"),
+        AIMessage(content="历史摘要2：继续执行后续步骤。"),
+    ])
+    settings = AstraConfig(workspace=tmp_path, api_key="test", context_limit=240)
+    app = create_app(
+        settings,
+        runtime_factory=lambda cfg: AstraRuntime(cfg, worker_model=worker, aux_model=aux),
+    )
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        thread_id = new_thread(client)
+        first = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "编写俄罗斯方块游戏"}).json()
+        assert first["session"]["title"] == "编写俄罗斯方块游戏"
+
+        client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "添加计分板与暂停功能"})
+        third = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "确认全部删除"}).json()
+
+        # Verify Tier-5 compaction actually replaced messages[0] with [Context Summary Archive]
+        runtime = app.state.chat.runtime
+        state = client.portal.call(runtime.get_state_values, thread_id)
+        assert str(state["messages"][0].content).startswith(ARCHIVE_PREFIX)
+
+        # Session title MUST remain the original locked title and archive summary MUST NOT leak as a user bubble
+        assert third["session"]["title"] == "编写俄罗斯方块游戏"
+        assert all(not msg["content"].startswith(ARCHIVE_PREFIX) for msg in third["session"]["messages"])
+        listed = {row["thread_id"]: row["title"] for row in client.get(f"{API}/sessions").json()["sessions"]}
+        assert listed[thread_id] == "编写俄罗斯方块游戏"
+
+        # Simulate a legacy pre-fix checkpoint whose archive HumanMessage lacked internal metadata
+        transcript_dir = tmp_path / ".transcripts"
+        transcript_dir.mkdir(parents=True, exist_ok=True)
+        legacy_tr = transcript_dir / "transcript_legacy.jsonl"
+        legacy_tr.write_text(
+            json.dumps({"type": "human", "id": "m1", "content": "旧会话原始需求：重构权限模块"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        legacy_tid = "web_legacycompacted"
+        client.portal.call(
+            runtime.graph.aupdate_state,
+            runtime._run_config(legacy_tid),
+            {
+                "messages": [
+                    HumanMessage(
+                        content=f"{ARCHIVE_PREFIX} (full transcript: .transcripts/transcript_legacy.jsonl)\nSummary:\n略"
+                    ),
+                    HumanMessage(content="确认执行"),
+                    AIMessage(content="已执行"),
+                ],
+                "status": "allow",
+            },
+            "extract_memory",
+        )
+        legacy_detail = client.get(f"{API}/sessions/detail", params={"thread_id": legacy_tid}).json()
+        assert legacy_detail["title"] == "旧会话原始需求：重构权限模块"
+        assert all(not msg["content"].startswith(ARCHIVE_PREFIX) for msg in legacy_detail["messages"])
+
+
+def test_session_rename_api_command_during_approval_and_restart_persistence(tmp_path):
+    def make_app():
+        worker = ScriptedChatModel(responses=[
+            AIMessage(content="Schema checked."),
+            AIMessage(content="", tool_calls=[{"name": "bash", "id": "rn_sh1", "args": {"command": "echo migrate"}}]),
+            AIMessage(content="Migration cancelled cleanly."),
+        ])
+        return create_app(
+            AstraConfig(workspace=tmp_path, api_key="test"),
+            runtime_factory=lambda cfg: AstraRuntime(cfg, worker_model=worker, shell_approval="always"),
+        )
+
+    with TestClient(make_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        thread_id = new_thread(client)
+        # 1. Validation checks
+        assert client.post(f"{API}/sessions/rename", json={"thread_id": "missing_tid", "title": "Valid"}).status_code == 404
+        assert client.post(f"{API}/sessions/rename", json={"thread_id": thread_id, "title": "   "}).status_code == 422
+        assert client.post(f"{API}/sessions/rename", json={"thread_id": thread_id, "title": "x" * 81}).status_code == 422
+
+        # 2. Rename empty session BEFORE first prompt -> first prompt must not overwrite custom title
+        renamed = client.post(f"{API}/sessions/rename", json={"thread_id": thread_id, "title": "  数据库迁移排障  "})
+        assert renamed.status_code == 200
+        assert renamed.json() == {"thread_id": thread_id, "title": "数据库迁移排障"}
+
+        after_first = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "检查 schema.sql"}).json()
+        assert after_first["session"]["title"] == "数据库迁移排障"
+
+        # 3. Rename WHILE paused on tool approval (interrupted) -> succeeds without disturbing pending_approval
+        paused = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "执行迁移脚本"}).json()
+        approval = paused["session"]["pending_approval"]
+        assert approval is not None
+        renamed_paused = client.post(f"{API}/sessions/rename", json={"thread_id": thread_id, "title": "生产紧急变更"})
+        assert renamed_paused.status_code == 200
+        detail_paused = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id}).json()
+        assert detail_paused["title"] == "生产紧急变更"
+        assert detail_paused["pending_approval"]["id"] == approval["id"]
+
+        client.post(f"{API}/chat/approval", json={
+            "thread_id": thread_id, "interrupt_id": approval["id"], "approved": False,
+        })
+
+        # 4. Rename via `/rename` slash command
+        cmd_res = client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "/rename 归档：数据库迁移"}).json()
+        assert cmd_res["outcome"]["status"] == "command"
+        assert cmd_res["session"]["title"] == "归档：数据库迁移"
+        assert "归档：数据库迁移" in cmd_res["session"]["commands"][-1]["card"]["summary"]
+
+    # 5. Restart persistence check
+    with TestClient(make_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        restored = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id}).json()
+        assert restored["title"] == "归档：数据库迁移"
+        listed = {row["thread_id"]: row["title"] for row in client.get(f"{API}/sessions").json()["sessions"]}
+        assert listed[thread_id] == "归档：数据库迁移"

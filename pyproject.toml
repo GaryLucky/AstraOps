@@ -55,6 +55,7 @@ packages = [
     "backend.app.infra",
     "backend.app.modules",
     "backend.app.modules.chat",
+    "backend.app.modules.settings",
 ]
 
 [tool.setuptools.package-data]

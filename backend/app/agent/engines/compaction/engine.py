@@ -196,7 +196,8 @@ class CompactionEngine:
                 f"{ARCHIVE_PREFIX} (full transcript: {rel_transcript})\n"
                 f"Active request: {active_request or '(continuing)'}\n"
                 f"Summary:\n{summary_body}"
-            )
+            ),
+            response_metadata={"astraops_internal": True},
         )
         compacted = [archive_msg, *tail]
         if self.event_bus:

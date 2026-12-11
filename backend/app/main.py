@@ -18,6 +18,7 @@ from .core.errors import APIError
 from .core.runtime import build_runtime, runtime_lifespan
 from .modules.chat.router import router
 from .modules.chat.schemas import Health
+from .modules.settings.router import router as settings_router
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ def create_app(
         return await health(request)
 
     app.include_router(router)
+    app.include_router(settings_router)
 
     return app
 

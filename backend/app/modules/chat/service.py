@@ -158,7 +158,9 @@ class ChatService:
         state = snapshot.values
         messages, message_ids = self._visible_messages(state)
         default_title = "新会话" if thread_id.startswith("web_") else thread_id
-        title = next((" ".join(msg.content.split())[:72] for msg in messages if msg.role == "user"), default_title)
+        title = self.runtime.session_titles.resolve(
+            thread_id, state.get("messages", []), default_title=default_title,
+        )
         approval = self._approval(snapshot)
         activity = []
         plans = []
@@ -215,6 +217,13 @@ class ChatService:
         await self.runtime.initialize_session(thread_id)
         return await self.detail(thread_id)
 
+    async def rename(self, thread_id: str, title: str) -> str:
+        await self._snapshot(thread_id)
+        try:
+            return self.runtime.session_titles.set_custom(thread_id, title)
+        except ValueError as exc:
+            raise APIError(422, "INVALID_REQUEST", str(exc)) from exc
+
     async def _result(self, thread_id: str, result: TurnOutcome | None) -> TurnResult:
         snapshot = await self._snapshot(thread_id)
         outcome = None
@@ -267,9 +276,15 @@ class ChatService:
             command, prompt, session, turns=state.get("turn_count", 0), cleared=bool(state.get("goal_active")),
             model_id=self.runtime.config.model_id,
             permissions=self.runtime.permissions,
+            session_titles=self.runtime.session_titles,
             list_sessions=self.sessions, get_graph=self.runtime.graph.get_graph,
         )
         session.permission_mode = self.runtime.permissions.get_mode(thread_id)
+        session.title = self.runtime.session_titles.resolve(
+            thread_id,
+            state.get("messages", []),
+            default_title="新会话" if thread_id.startswith("web_") else thread_id,
+        )
         _, ids = self._visible_messages(snapshot.values)
         await asyncio.to_thread(self.command_log.append, thread_id, ids[-1] if ids else None, card)
         session.commands = await asyncio.to_thread(self.command_log.read, thread_id, ids[-100:])

@@ -19,6 +19,12 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 | GET | `/sessions` | `limit` 整数，默认 30，范围 1–100 | 200 · `{"sessions":[SessionSummary]}`，最新会话优先 |
 | POST | `/sessions` | `{}` | 201 · `Session`，服务生成 ID 并保存空会话 |
 | GET | `/sessions/detail` | `thread_id` 查询参数 | 200 · `Session` |
+| POST | `/sessions/rename` | `{"thread_id":"…","title":"…"}` | 200 · `{"thread_id":"…","title":"…"}`，重命名会话并持久化 |
+| GET | `/skills` | 无 | 200 · 返回三层目录路径 `roots`（`builtin`、`workspace`、`global`）与全部条目 `skills` |
+| GET | `/skills/detail` | `source`、`name` 查询参数 | 200 · `SkillDetailResponse`（含完整 `body` 与覆盖状态） |
+| POST | `/skills` | `{"source":"workspace" \| "global","name":"…","description":"…","body":"…","overwrite":true}` | 200 · `SkillListingItem`，创建或更新工作区/全局 skill |
+| POST | `/skills/delete` | `{"source":"workspace" \| "global","name":"…"}` | 200 · `{"deleted":true}`，删除工作区/全局 skill |
+| POST | `/skills/copy` | `{"name":"…","from_source":"…","to_source":"workspace" \| "global","overwrite":false}` | 200 · `SkillListingItem`，跨层复制/提升 skill |
 | GET | `/permissions/pending` | `thread_id` 查询参数 | 200 · 返回当前会话权限模式 `mode`、待审批项 `pending` 与有效授权 `grants` |
 | POST | `/permissions/mode` | `{"thread_id":"…","mode":"read_only" \| "auto" \| "auto_review"}` | 200 · 切换当前会话权限模式（只读 / 默认 / 独立审查 Agent 自动审批） |
 | POST | `/chat` | `{"thread_id":"…","prompt":"…"}` | 200 · `TurnResult` |
@@ -63,7 +69,7 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 ## 数据
 
 - `Health` 字段为 `status`（`ok` 或 `setup_required`）、`version`、`workspace`（目录名）、`model_id`。模型配置缺失时保留页面和健康检查，依赖运行时的接口返回 503。
-- `SessionSummary` 字段为 `thread_id`、`title`、`status`、`tokens`、`message_count`。标题来自首条用户消息，空会话显示“新会话”。
+- `SessionSummary` 字段为 `thread_id`、`title`、`status`、`tokens`、`message_count`。标题持久化保存在 `.agent/sessions.sqlite`（默认锁定首条用户消息，不受后续上下文压缩影响，也可随时重命名），空会话显示“新会话”。
 - `Session` 包含摘要字段，并返回最近 100 条用户与助手消息 `messages: [{role, content}]`、活动目标 `goal`（字符串或 `null`）、会话权限模式 `permission_mode`（`read_only` / `auto` / `auto_review`）、当前 `pending_approval`（对象或 `null`）及关联的活动定时任务数 `scheduled_jobs`（整数）。审批对象包含 `id`、`tool`、`intent`（模型意图说明或 `null`）、`review_note`（独立审查 Agent 提示或 `null`）、`reason`、`args`。
 - `Session.activity` 提供最近的调用事件，分组字段为 `message_index`（对应 `messages` 的从零开始的索引）与 `events`。历史日志缺少消息关联或对应消息已不在返回范围时，`message_index` 为 `null`。
 - `Session.commands` 包含最近 30 条命令结果，每项含 `id`、`position` 和 `card`。`position` 表示该卡片之前有多少条可见消息。`card.prompt` 是原始命令，`card.name` 是标准命令名，其余字段按命令提供状态、会话列表、历史预览、调用记录等。记录保存在 `.agent/web_commands.sqlite`，不进入模型消息。
@@ -73,6 +79,7 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 - `Session.plans` 提供与当前消息列表关联的已保存执行计划，每组有 `message_index` 与 `items`。每个请求保留最近一次 `todo_write` 的清单。
 - `TurnResult` 字段为 `session` 和 `outcome`。后者包含 `status`、`reply_text`、`tokens`、`turns`。审批信息以返回的会话快照为准。处于 `defer` 时可限速轮询。
 - `prompt` 去除首尾空白后必须非空，最大 16,000 字符。命令用法见 `GET /commands`。`/goal` 条件最多 4000 个字符。`/new`、`/use` 和 `/resume` 可省略请求体中的 `thread_id`，客户端应使用返回的 `session.thread_id`。等待审批或后台结果时仍可查询状态，执行新任务需先处理等待事项。Shell、启动子代理、连接 MCP 及运行工作流要求显式批准。
+- Skills 采用三层合并：**内置 `builtin`**（必定加载，名称保留不可覆盖，只读）、**工作区 `workspace`**（`<workspace>/skills/*/SKILL.md`，工作区内会话共享，优先于全局）、**外部全局 `global`**（默认 `~/.astraops/skills`，可由 `ASTRAOPS_GLOBAL_SKILLS_DIR` 指定，本机所有 Agent 可用）。主代理调用 `save_skill` 时，写入 `workspace` 遵循会话权限模式（`read_only` 需人工确认、`auto` 直接允许、`auto_review` 交审查 Agent），写入 `global` 一律需人工单次确认，覆盖内置名称直接拒绝。
 
 ## 错误与并发
 

@@ -33,7 +33,7 @@ from backend.app.agent.graphs.subagent import SubagentEngine
 from backend.app.agent.graphs.team_graph import TeamEngine
 from backend.app.agent.graphs.workflow_graph import WorkflowEngine
 from backend.app.agent.host.commands import CommandError, continuation_target, help_text, parse_command
-from backend.app.agent.host.sessions import format_session_row, format_sessions
+from backend.app.agent.host.sessions import SessionTitleStore, format_session_row, format_sessions
 from backend.app.infra.checkpointer import DurableSqliteSaver
 from backend.app.infra.locking import file_lock
 from backend.app.infra.model_factory import build_chat_model
@@ -149,9 +149,17 @@ class AstraRuntime:
 
         # 2. Domain Engines (#2 - #12)
         self.memory = MemoryEngine(self.workspace, model=effective_aux, event_bus=self.bus.events)
-        self.skills = SkillEngine(self.workspace, fallback_dir=config.skills_fallback_dir)
+        self.skills = SkillEngine(
+            self.workspace,
+            fallback_dir=config.skills_fallback_dir,
+            global_dir=config.global_skills_dir,
+            event_bus=self.bus.events,
+        )
         self.policy = SecurityPolicyEngine(
-            self.workspace, event_bus=self.bus.events, shell_approval=shell_approval
+            self.workspace,
+            event_bus=self.bus.events,
+            shell_approval=shell_approval,
+            builtin_skill_names=self.skills.builtin_names,
         )
         self.compaction = CompactionEngine(
             self.workspace,
@@ -198,6 +206,7 @@ class AstraRuntime:
             bus=self.bus,
             task_engine=self.tasks,
             background_engine=self.background,
+            skill_engine=self.skills,
         )
 
         # Read-only subagent
@@ -210,6 +219,7 @@ class AstraRuntime:
         self.subagent = SubagentEngine(self.worker_model, ro_tools, self.workspace)
 
         # Durable SQLite Checkpointer
+        self.session_titles = SessionTitleStore(self.workspace)
         self._owns_checkpointer = checkpointer is None
         self.checkpointer: BaseCheckpointSaver[Any] = checkpointer or DurableSqliteSaver(
             self.workspace / ".agent" / "checkpoints.sqlite"
@@ -261,7 +271,7 @@ class AstraRuntime:
             skill_engine=self.skills,
             cron_engine=self.cron,
             mcp_engine=self.mcp,
-            reserved_tool_names_getter=lambda: prelim_names | {"load_skill", "schedule_cron", "list_crons", "cancel_cron", "connect_mcp", "subagent"},
+            reserved_tool_names_getter=lambda: prelim_names | {"load_skill", "save_skill", "schedule_cron", "list_crons", "cancel_cron", "connect_mcp", "subagent"},
             subagent_runner=self.subagent.arun,
         )
         return [*fs_tools, *task_tools, *svc_tools, wf_tool, *team_tools]
@@ -297,9 +307,12 @@ class AstraRuntime:
         rows = []
         for tid in self.list_thread_ids():
             snap = await self.graph.aget_state(self._run_config(tid))
+            entry = self.session_titles.get_entry(tid)
+            custom_title = entry[0] if entry and entry[1] else None
             rows.append(format_session_row(
                 tid, dict(snap.values or {}),
                 active=tid == self.default_thread_id, interrupted=bool(getattr(snap, "interrupts", ())),
+                custom_title=custom_title,
             ))
         return format_sessions(rows)
 
@@ -389,6 +402,9 @@ class AstraRuntime:
         cur_events = list(cur.get("goal_events", []))
         prev_count = len(cur.get("messages", []))
 
+        if name == "rename":
+            new_title = self.session_titles.set_custom(thread_id, arg)
+            return TurnOutcome(status="command", reply_text=f"会话已重命名为：{new_title}", tokens=cur_tokens)
         if name == "permissions":
             text = self.permissions.describe(thread_id, arg)
             snap = await self.session_snapshot(thread_id)
@@ -448,6 +464,7 @@ class AstraRuntime:
                 "status": "running",
                 "stop_reason": "",
             }
+            self.session_titles.ensure_initial(thread_id, stripped)
             await self.bus.events.apublish(
                 "user.prompt_submit", {"query": arg, "message_id": message_id}, source="host",
             )
@@ -514,6 +531,8 @@ class AstraRuntime:
         else:
             prompt_text = stripped
 
+        if not command:
+            self.session_titles.ensure_initial(thread_id, stripped)
         message_id = str(uuid4())
         await self.bus.events.apublish(
             "user.prompt_submit", {"query": prompt_text, "message_id": message_id}, source="host",

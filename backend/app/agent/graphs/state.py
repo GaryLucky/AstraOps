@@ -7,6 +7,9 @@ from typing import Annotated, Any, TypedDict
 from langchain_core.messages import BaseMessage, HumanMessage
 from langgraph.graph.message import add_messages
 
+from backend.app.agent.engines.compaction import ARCHIVE_PREFIX
+from backend.app.infra.text import extract_message_text
+
 _INTERNAL_MESSAGE = "astraops_internal"
 
 
@@ -16,7 +19,11 @@ def internal_human_message(content: str) -> HumanMessage:
 
 
 def is_internal_message(message: object) -> bool:
-    return isinstance(message, HumanMessage) and message.response_metadata.get(_INTERNAL_MESSAGE) is True
+    if not isinstance(message, HumanMessage):
+        return False
+    if message.response_metadata.get(_INTERNAL_MESSAGE) is True:
+        return True
+    return extract_message_text(message).startswith(ARCHIVE_PREFIX)
 
 
 @dataclass(frozen=True)

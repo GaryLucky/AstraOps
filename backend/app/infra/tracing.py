@@ -13,7 +13,7 @@ from backend.app.agent.engines.bus.events import DomainEvent, EventBus
 from backend.app.infra.storage import append_line_resilient
 
 TRACE_METADATA_FIELDS = frozenset({
-    "actor", "role", "outcome", "request_id", "task_id", "action", "active", "chars", "compacted", "count", "duration_ms",
+    "name", "source", "actor", "role", "outcome", "request_id", "task_id", "action", "active", "chars", "compacted", "count", "duration_ms",
     "exit_code", "failed", "message_id", "messages", "messages_count", "met",
     "status", "tokens", "tool", "tool_calls", "tools_count", "turn", "turns",
 })

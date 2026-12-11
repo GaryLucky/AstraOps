@@ -86,7 +86,7 @@ def goal_panels(state: dict, indexes: dict[str, int]) -> list[GoalPanel]:
 async def command_card(
     command: Command, prompt: str, session: Session, *,
     turns: int, cleared: bool, list_sessions: Callable[[int], Awaitable[list[SessionSummary]]],
-    model_id: str, get_graph: Callable, permissions,
+    model_id: str, get_graph: Callable, permissions, session_titles=None,
 ) -> CommandCard:
     name, arg = command.name, command.arg
     goal = session.goals[-1] if session.goals else None
@@ -112,8 +112,11 @@ async def command_card(
     elif name == "sessions":
         card.sessions = await list_sessions(100)
         card.summary = f"最近的会话 · {len(card.sessions)}"
-    elif name in {"new", "use"}:
+    elif name == "new" or name == "use":
         card.summary = ("已创建会话" if name == "new" else "已打开会话") + " · " + session.thread_id
+    elif name == "rename":
+        new_title = session_titles.set_custom(session.thread_id, arg) if session_titles else arg
+        card.summary = f"已重命名会话 · {new_title}"
     elif name in {"trace", "stream"} and arg:
         card.enabled = arg == "on"
         card.summary = ("调用过程" if name == "trace" else "流式文本") + ("已开启" if card.enabled else "已关闭")

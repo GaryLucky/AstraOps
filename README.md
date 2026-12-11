@@ -138,7 +138,19 @@ Web 前端负责会话列表、输入、Markdown 回复、计划进度和审批�
 | Workflow 工作流 | 重复运行预先注册的多步任务 | 通过 LangGraph `Send` 并发执行子步骤，用执行日志支持恢复，并限制并发和 Token 预算。 |
 | Cron 与后台命令 | 延后处理、周期执行或等待耗时命令 | 定时触发和后台完成事件会进入入站队列，供对应会话在可继续时处理。 |
 
-Skills 按需提供任务指引。MCP 可连接宿主配置的 Stdio 服务，将可用工具接入运行时。Web 端按策略弹出工具审批，文件工具也会校验目标路径是否在当前工作区内。 [工具封装](backend/app/agent/tools/) · [协作引擎](backend/app/agent/graphs/team_graph.py) · [权限策略](backend/app/agent/engines/hooks_policy/)
+Skills 按需提供任务指引。点击左下角「设置 · Skills」可以查看内置技能、新建和编辑自定义技能、复制层级或二次确认删除。技能保存后下一轮对话立即生效，无需重启。
+
+| 层级 | 目录 | 同名优先级与权限 |
+|---|---|---|
+| 内置 builtin | `backend/app/agent/skills/` | 始终加载，名称保留，不能被自定义技能覆盖或通过界面修改 |
+| 工作区 workspace | `<workspace>/skills/` | 当前工作区所有会话共享，优先于同名全局技能 |
+| 全局 global | `~/.astraops/skills/` | 同一配置下各工作区共享，可用 `ASTRAOPS_GLOBAL_SKILLS_DIR` 指定其他目录 |
+
+主代理可用 `save_skill` 保存可复用的操作流程。工作区技能在 `auto` 模式下直接保存，`read_only` 模式需人工确认，`auto_review` 模式交由独立审查模型判断。全局技能在所有模式下均需人工确认。队友可以查看技能目录并调用 `load_skill`，新一轮队友任务也会更新目录。技能删除由设置界面的人工操作完成。
+
+设置界面展示每层条目及其生效或被覆盖状态。复制操作复制技能的名称、描述和指令正文，脚本与附件需要另行管理。技能正文上限为 64,000 个 UTF-8 字节。被覆盖的自定义文件仍可查看与删除。
+
+MCP 可连接宿主配置的 Stdio 服务，将可用工具接入运行时。Web 端按策略弹出工具审批，文件工具也会校验目标路径是否在当前工作区内。 [工具封装](backend/app/agent/tools/) · [协作引擎](backend/app/agent/graphs/team_graph.py) · [权限策略](backend/app/agent/engines/hooks_policy/)
 
 ### AstraBus 的三条通道
 
@@ -192,7 +204,7 @@ AstraOps 源自 `aitrace` 的四引擎方案，当前由一个基础设施层和
 | 2 | `backend.app.agent.engines.memory` | Markdown + YAML Frontmatter 长期记忆、持久/临时作用域过滤、LLM+关键词降级检索、超阈值合并与回滚，同步桥接 LangGraph `BaseStore` |
 | 3 | `backend.app.agent.graphs.workflow_graph` | 受信任工作流注册表 + **LangGraph `Send` 动态扇出子图** + 语义键 JSONL Journal 断点续跑 + Token 预算与并发守卫 |
 | 4 | `backend.app.agent.graphs.goal_node` | 独立无工具裁判 (`PromptGoalEvaluator`) + 事件溯源目标状态机 (`GoalEngine`) + `allow / block / defer / achieved / failed / limit` 决策 |
-| 5 | `backend.app.agent.engines.skills` | `skills/*/SKILL.md` 扫描与两阶段按需注入 |
+| 5 | `backend.app.agent.engines.skills` | 内置、工作区和全局三层技能注册表，支持热更新、管理与按需注入 |
 | 6 | `backend.app.agent.engines.cron` | 5 字段 Cron 表达式校验匹配与持久化定时任务，触发后直接投递 `IngressBus` |
 | 7 | `backend.app.agent.engines.compaction` | 面向 `BaseMessage` 的 **5 级上下文压缩**（大结果落盘预览 → 预算 → snip → micro → 摘要归档 + `prompt_too_long` 应急压缩），配合 `ReplaceMessages` 原子更新 |
 | 8 | `backend.app.agent.engines.hooks_policy` | 纯安全策略引擎（黑名单、工作区路径边界、MCP `allow_tools` 白名单），挂载到 `EventBus` 拦截器并与 `interrupt()` 联动 |

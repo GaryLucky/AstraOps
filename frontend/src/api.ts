@@ -20,6 +20,26 @@ export interface Message {
 
 export type ApprovalScope = 'once' | 'file' | 'task'
 export type PermissionMode = 'read_only' | 'auto' | 'auto_review'
+export type SkillSource = 'builtin' | 'workspace' | 'global'
+
+export interface SkillListing {
+  name: string
+  description: string
+  source: SkillSource
+  path: string
+  editable: boolean
+  effective: boolean
+  shadowed_by: SkillSource | null
+}
+
+export interface SkillDetail extends SkillListing {
+  body: string
+}
+
+export interface SkillsCatalog {
+  roots: Record<SkillSource, string | null>
+  skills: SkillListing[]
+}
 export interface PermissionGrant {
   id: string
   actor: string
@@ -244,6 +264,8 @@ export const api = {
   sessions: () => request<{ sessions: SessionSummary[] }>('/sessions'),
   create: () => request<Session>('/sessions', {}),
   detail: (threadId: string) => request<Session>('/sessions/detail?' + new URLSearchParams({ thread_id: threadId })),
+  renameSession: (thread_id: string, title: string) =>
+    request<{ thread_id: string; title: string }>('/sessions/rename', { thread_id, title }),
   chat: (threadId: string | undefined, prompt: string) =>
     streamRequest('/chat/stream', threadId ? { thread_id: threadId, prompt } : { prompt }),
   permissions: (thread_id: string) => request<{ mode?: PermissionMode; pending: Approval[]; grants: PermissionGrant[] }>(
@@ -258,4 +280,13 @@ export const api = {
   approve: (threadId: string, interruptId: string, approved: boolean, scope: ApprovalScope) =>
     streamRequest('/chat/approval/stream', { thread_id: threadId, interrupt_id: interruptId, approved, scope }),
   poll: (threadId: string) => streamRequest('/chat/poll/stream', { thread_id: threadId }),
+  skills: () => request<SkillsCatalog>('/skills'),
+  skillDetail: (source: SkillSource, name: string) =>
+    request<SkillDetail>('/skills/detail?' + new URLSearchParams({ source, name })),
+  saveSkill: (source: 'workspace' | 'global', name: string, description: string, body: string, overwrite = true) =>
+    request<SkillListing>('/skills', { source, name, description, body, overwrite }),
+  deleteSkill: (source: 'workspace' | 'global', name: string) =>
+    request<{ deleted: boolean }>('/skills/delete', { source, name }),
+  copySkill: (name: string, from_source: SkillSource, to_source: 'workspace' | 'global', overwrite = false) =>
+    request<SkillListing>('/skills/copy', { name, from_source, to_source, overwrite }),
 }

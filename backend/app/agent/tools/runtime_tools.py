@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 import json
+from typing import Literal
 
 from langchain_core.tools import BaseTool, tool
 
@@ -88,8 +89,19 @@ def build_runtime_service_tools(
 ) -> list[BaseTool]:
     @tool
     def load_skill(name: str) -> str:
-        """Load the full SKILL.md instructions for an installed skill by name."""
+        """Load the full SKILL.md instructions for an installed skill by name (catalog entries show [builtin|workspace|global])."""
         return skill_engine.load_skill(name)
+
+    @tool
+    def save_skill(
+        name: str,
+        description: str,
+        body: str,
+        scope: Literal["workspace", "global"] = "workspace",
+    ) -> str:
+        """Create or update a reusable skill (SKILL.md). Use scope='workspace' for skills shared in this workspace; 'global' makes it available to all AstraOps agents on this machine and always requires user approval. Built-in skill names are reserved. Name format: lowercase letters, digits, and '-'."""
+        rec = skill_engine.save(scope, name, description, body, actor="agent")
+        return f"Saved {rec.source} skill '{rec.name}' -> {rec.path}. It is now listed in the skill catalog."
 
     @tool
     def schedule_cron(
@@ -119,7 +131,7 @@ def build_runtime_service_tools(
 
     connect_mcp.description = f"Connect a host-configured MCP server. Available: {avail}"
 
-    tools: list[BaseTool] = [load_skill, schedule_cron, list_crons, cancel_cron, connect_mcp]
+    tools: list[BaseTool] = [load_skill, save_skill, schedule_cron, list_crons, cancel_cron, connect_mcp]
 
     if subagent_runner is not None:
 

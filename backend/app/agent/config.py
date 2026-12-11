@@ -13,6 +13,7 @@ from backend.app.agent.engines.hooks_policy.models import (
     normalize_permission_mode,
 )
 from backend.app.core.environment import load_config_environment
+from backend.app.core.paths import default_global_skills_dir
 
 
 class AstraConfig(BaseModel):
@@ -42,6 +43,7 @@ class AstraConfig(BaseModel):
     workflow_agent_cap: int = 1000
 
     skills_fallback_dir: Path | None = None
+    global_skills_dir: Path | None = None
     mcp_config_path: Path | None = None
 
     def resolved_workspace(self) -> Path:
@@ -88,6 +90,13 @@ class AstraConfig(BaseModel):
         except ValueError:
             perm_mode = DEFAULT_PERMISSION_MODE
 
+        raw_global_skills = (os.getenv("ASTRAOPS_GLOBAL_SKILLS_DIR") or "").strip()
+        global_skills = (
+            Path(raw_global_skills).expanduser().resolve()
+            if raw_global_skills
+            else default_global_skills_dir()
+        )
+
         return cls(
             workspace=(workspace or Path.cwd()).resolve(),
             model_id=model_id,
@@ -99,4 +108,5 @@ class AstraConfig(BaseModel):
             api_key=api_key,
             base_url=base_url,
             max_turns=max_turns,
+            global_skills_dir=global_skills,
         )

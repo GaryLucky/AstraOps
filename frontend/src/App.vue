@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PermissionModePicker, { PERMISSION_MODE_OPTIONS } from './PermissionModePicker.vue'
 import PermissionPanel from './PermissionPanel.vue'
+import SettingsPanel from './SettingsPanel.vue'
 import ChatMessage from './ChatMessage.vue'
 import CommandResult from './CommandResult.vue'
 import GoalCard from './GoalCard.vue'
@@ -14,6 +15,7 @@ const {
   lastUserIndex, activeActivityIndex, activityPanels, planPanels, historyActivity,
   commands, timeline, goalPanels, showTrace, commandError, waiting, canSend,
   permissionMode, modeChanging, setPermissionMode,
+  renaming, renameSession,
   refresh, selectSession, createSession, send, decide, permissionRevision,
 } = useStudio()
 
@@ -24,6 +26,7 @@ const currentModeMeta = computed(
 const permissions = ref<InstanceType<typeof PermissionPanel>>()
 const counts = ref({ pending: 0, grants: 0 })
 const sidebarOpen = ref(false)
+const settingsOpen = ref(false)
 const conversation = ref<HTMLElement>()
 const editor = ref<HTMLTextAreaElement>()
 const scrollbarWidth = ref(0)
@@ -82,6 +85,57 @@ async function newSession() {
 
 async function openSession(threadId: string) {
   if (await selectSession(threadId)) sidebarOpen.value = false
+}
+
+const renamingId = ref<string | null>(null)
+const renamingLocation = ref<'sidebar' | 'inspector'>('sidebar')
+const renameDraft = ref('')
+let renameInputEl: HTMLInputElement | null = null
+
+function setRenameInput(el: unknown) {
+  renameInputEl = el instanceof HTMLInputElement ? el : null
+}
+
+async function startRename(threadId: string, title: string, location: 'sidebar' | 'inspector' = 'sidebar') {
+  if (!ready.value || renaming.value) return
+  renamingId.value = threadId
+  renamingLocation.value = location
+  renameDraft.value = title
+  await nextTick()
+  renameInputEl?.focus()
+  renameInputEl?.select()
+}
+
+function cancelRename() {
+  renamingId.value = null
+  renameDraft.value = ''
+}
+
+async function commitRename() {
+  const targetId = renamingId.value
+  if (!targetId || renaming.value) return
+  const draft = renameDraft.value
+  if (!draft.trim()) {
+    cancelRename()
+    return
+  }
+  if (await renameSession(targetId, draft)) {
+    cancelRename()
+  } else {
+    await nextTick()
+    renameInputEl?.focus()
+  }
+}
+
+function onRenameKey(event: KeyboardEvent) {
+  if (event.isComposing) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    void commitRename()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelRename()
+  }
 }
 
 function useExample(text: string) {
@@ -172,17 +226,56 @@ function onPromptKey(event: KeyboardEvent) {
       </div>
       <nav class="sessions" aria-label="已保存会话">
         <p v-if="!sessions.length" class="placeholder">{{ ready ? '暂无保存的会话' : '连接后可查看会话' }}</p>
-        <button
+        <div
           v-for="row in sessions"
           :key="row.thread_id"
-          type="button"
-          :title="row.title"
-          :disabled="busy"
-          :aria-current="row.thread_id === current?.thread_id ? 'true' : undefined"
-          @click="openSession(row.thread_id)"
-        >{{ row.title }}</button>
+          class="session-row"
+          :class="{
+            active: row.thread_id === current?.thread_id,
+            editing: renamingId === row.thread_id && renamingLocation === 'sidebar',
+          }"
+        >
+          <input
+            v-if="renamingId === row.thread_id && renamingLocation === 'sidebar'"
+            :ref="setRenameInput"
+            v-model="renameDraft"
+            class="session-rename-input"
+            type="text"
+            maxlength="80"
+            aria-label="会话名称"
+            :disabled="renaming"
+            @keydown="onRenameKey"
+            @blur="commitRename"
+          />
+          <template v-else>
+            <button
+              class="session-select"
+              type="button"
+              :title="row.title + '（双击重命名）'"
+              :disabled="busy"
+              :aria-current="row.thread_id === current?.thread_id ? 'true' : undefined"
+              @click="openSession(row.thread_id)"
+              @dblclick.stop="startRename(row.thread_id, row.title, 'sidebar')"
+            >{{ row.title }}</button>
+            <button
+              class="session-edit"
+              type="button"
+              title="重命名会话"
+              :aria-label="'重命名 ' + row.title"
+              :disabled="!ready || renaming"
+              @click.stop="startRename(row.thread_id, row.title, 'sidebar')"
+            >✎</button>
+          </template>
+        </div>
       </nav>
-      <a class="offline" href="/legacy/index.html">↗ 本地文件控制台</a>
+      <button
+        class="settings-entry"
+        type="button"
+        :disabled="connection === 'connecting' || connection === 'offline'"
+        @click="settingsOpen = true"
+      >
+        <span aria-hidden="true">⚙</span> 设置 · Skills
+      </button>
     </aside>
     <main class="workbench" :style="{ '--scrollbar-w': scrollbarWidth + 'px' }">
       <header class="topbar">
@@ -301,7 +394,35 @@ function onPromptKey(event: KeyboardEvent) {
     <aside class="inspector" aria-label="会话详情">
       <h2>会话详情</h2>
       <dl>
-        <div><dt>当前会话</dt><dd>{{ current?.title || '—' }}</dd></div>
+        <div>
+          <dt>当前会话</dt>
+          <dd class="inspector-title-row">
+            <input
+              v-if="current && renamingId === current.thread_id && renamingLocation === 'inspector'"
+              :ref="setRenameInput"
+              v-model="renameDraft"
+              class="session-rename-input"
+              type="text"
+              maxlength="80"
+              aria-label="重命名当前会话"
+              :disabled="renaming"
+              @keydown="onRenameKey"
+              @blur="commitRename"
+            />
+            <template v-else>
+              <span class="inspector-title">{{ current?.title || '—' }}</span>
+              <button
+                v-if="current"
+                class="inspector-rename-btn"
+                type="button"
+                title="重命名当前会话"
+                aria-label="重命名当前会话"
+                :disabled="!ready || renaming"
+                @click="startRename(current.thread_id, current.title, 'inspector')"
+              >✎ 重命名</button>
+            </template>
+          </dd>
+        </div>
         <div v-if="current"><dt>会话 ID</dt><dd>{{ current.thread_id }}</dd></div>
         <div><dt>状态</dt><dd>{{ sessionStatus || '—' }}</dd></div>
         <div><dt>消息</dt><dd>{{ current?.message_count ?? '—' }}</dd></div>
@@ -315,5 +436,6 @@ function onPromptKey(event: KeyboardEvent) {
       </dl>
       <span class="version">v{{ health?.version || '0.1' }}</span>
     </aside>
+    <SettingsPanel v-if="settingsOpen" @close="settingsOpen = false" />
   </div>
 </template>

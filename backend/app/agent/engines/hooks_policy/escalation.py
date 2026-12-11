@@ -188,6 +188,10 @@ class PermissionBroker:
         ctx = call.context
         sensitive = call.kind == "sensitive"
         visible = {"path": args.get("path")} if sensitive else args
+        if call.tool == "save_skill" and isinstance(visible, dict) and isinstance(visible.get("body"), str):
+            raw_body = visible["body"]
+            if len(raw_body) > 1200:
+                visible = {**visible, "body": raw_body[:1200] + "\n…(正文预览已截断)"}
         if call.tool.startswith("mcp__"):
             visible = _redact(visible)
         note = None if sensitive else ((review_note or call.review_note or "").strip() or None)

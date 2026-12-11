@@ -21,6 +21,7 @@ export function useStudio() {
   const health = ref<Health>()
   const busy = ref(false)
   const modeChanging = ref(false)
+  const renaming = ref(false)
   const preferredMode = ref<PermissionMode>(loadStoredMode())
   const permissionRevision = ref(0)
   const commands = ref<CommandSpec[]>([])
@@ -195,6 +196,7 @@ export function useStudio() {
       const latest = await api.detail(threadId)
       if (!disposed && !busy.value && current.value === previous) {
         if (
+          latest.title !== previous.title ||
           latest.commands.at(-1)?.id !== previous.commands.at(-1)?.id ||
           latest.goal !== previous.goal ||
           latest.permission_mode !== previous.permission_mode ||
@@ -329,6 +331,36 @@ export function useStudio() {
     return perform(async () => updateSession(await createAndSyncMode(), true))
   }
 
+  async function renameSession(threadId: string, rawTitle: string): Promise<boolean> {
+    const clean = rawTitle.trim().replace(/\s+/g, ' ')
+    if (!clean) {
+      notice.value = { message: '会话名称不能为空。', error: true }
+      return false
+    }
+    const existing = sessions.value.find((row) => row.thread_id === threadId) ??
+      (current.value?.thread_id === threadId ? current.value : undefined)
+    if (existing && existing.title === clean) return true
+    if (!ready.value || renaming.value) return false
+    renaming.value = true
+    try {
+      const updated = await api.renameSession(threadId, clean)
+      sessions.value = sessions.value.map((row) =>
+        row.thread_id === threadId ? { ...row, title: updated.title } : row,
+      )
+      if (current.value?.thread_id === threadId) {
+        current.value = { ...current.value, title: updated.title }
+      }
+      notice.value = undefined
+      return true
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '重命名会话失败，请稍后重试。'
+      notice.value = { message, error: true }
+      return false
+    } finally {
+      renaming.value = false
+    }
+  }
+
   async function setPermissionMode(mode: PermissionMode) {
     preferredMode.value = mode
     localStorage.setItem('astraops.permission_mode', mode)
@@ -395,6 +427,7 @@ export function useStudio() {
     lastUserIndex, activeActivityIndex, activityPanels, planPanels, historyActivity,
     commands, timeline, goalPanels, showTrace, commandError, waiting, canSend,
     permissionMode, modeChanging, setPermissionMode,
+    renaming, renameSession,
     refresh, selectSession, createSession, send, decide, permissionRevision,
   }
 }

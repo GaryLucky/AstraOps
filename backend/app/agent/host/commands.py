@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import re
 
 from backend.app.agent.graphs.goal_node import CLEAR_ALIASES, MAX_GOAL_LENGTH
+from backend.app.agent.host.sessions import MAX_SESSION_TITLE_LENGTH
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ COMMANDS = (
     CommandSpec("sessions", "列出保存的会话", aliases=("threads",)),
     CommandSpec("new", "创建并打开新会话", "[会话 ID]"),
     CommandSpec("use", "打开已有会话", "<会话 ID>", ("resume",)),
+    CommandSpec("rename", "重命名当前会话", "<新名称>"),
     CommandSpec("graph", "查看主 Agent 运行图和 Mermaid 源码"),
     CommandSpec("stream", "切换流式文本显示", "<on | off>"),
     CommandSpec("help", "查看命令和用法"),
@@ -65,6 +67,10 @@ def parse_command(prompt: str, *, web: bool = False) -> Command | None:
     name = spec.name
     if name == "goal" and len(arg) > MAX_GOAL_LENGTH:
         raise CommandError(f"目标内容不能超过 {MAX_GOAL_LENGTH} 个字符。")
+    if name == "rename":
+        arg = " ".join(arg.split()).strip()
+        if len(arg) > MAX_SESSION_TITLE_LENGTH:
+            raise CommandError(f"会话名称不能超过 {MAX_SESSION_TITLE_LENGTH} 个字符。")
     if name == "trace" or name == "stream":
         arg = arg.lower()
     if (not spec.usage and arg
@@ -72,7 +78,7 @@ def parse_command(prompt: str, *, web: bool = False) -> Command | None:
                 r"revoke [0-9a-f]{32}|mode(?:\s+(?:read_only|readonly|read-only|ro|auto|default|auto_review|autoreview|auto-review|review))?",
                 arg.strip().lower(),
             )
-            or name == "use" and not arg
+            or name in {"use", "rename"} and not arg
             or name == "stream" and arg not in {"on", "off"}
             or name == "trace" and arg not in {"", "on", "off"}
             or name == "history" and arg and not re.fullmatch(r"[1-9][0-9]?|100", arg)):

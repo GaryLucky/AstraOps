@@ -16,6 +16,7 @@ from .schemas import (
     ChatRequest,
     CreateSession,
     ErrorBody,
+    RenameSession,
     Session,
     SessionList,
     SessionRequest,
@@ -124,6 +125,12 @@ async def create_session(body: CreateSession, service: Service) -> Session:
 @router.get("/sessions/detail")
 async def session_detail(thread_id: ThreadID, service: Service) -> Session:
     return await service.detail(thread_id)
+
+
+@router.post("/sessions/rename")
+async def rename_session(body: RenameSession, service: RuntimeService) -> dict:
+    title = await service.rename(body.thread_id, body.title)
+    return {"thread_id": body.thread_id, "title": title}
 
 
 @router.post("/chat")

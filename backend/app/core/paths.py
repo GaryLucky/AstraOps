@@ -21,3 +21,7 @@ def default_env_file() -> Path:
 def bundled_skills_dir() -> Path | None:
     skills = APP_DIR / "agent" / "skills"
     return skills if skills.is_dir() else None
+
+
+def default_global_skills_dir() -> Path:
+    return (Path.home() / ".astraops" / "skills").resolve()

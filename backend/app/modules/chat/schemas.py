@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 ThreadID = Annotated[str, StringConstraints(min_length=1)]
+SessionTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Prompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 PermissionMode = Literal["read_only", "auto", "auto_review"]
 
@@ -26,6 +27,10 @@ class CreateSession(BaseModel):
 
 class SessionRequest(CreateSession):
     thread_id: ThreadID
+
+
+class RenameSession(SessionRequest):
+    title: SessionTitle
 
 
 class ChatRequest(CreateSession):

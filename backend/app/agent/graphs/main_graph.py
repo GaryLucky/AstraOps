@@ -269,7 +269,12 @@ def build_main_agent_graph(
             "When calling any approval-gated tool that includes an 'intent' parameter, "
             "write one concise sentence in the user's language explaining WHY you need "
             "this operation and WHAT effect it will have (do not merely repeat the raw command).",
-            f"Available skills (call load_skill to read full instructions):\n{skills_cat}",
+            (
+                "Available skills (source in brackets; call load_skill to read full instructions). "
+                "Built-in skills are always available. You may create reusable skills with save_skill "
+                "(scope='workspace' by default; scope='global' requires user approval) when you establish "
+                f"a repeatable workflow worth preserving:\n{skills_cat}"
+            ),
             f"Connected MCP servers: {connected_mcps}",
         ]
         if mem_index:

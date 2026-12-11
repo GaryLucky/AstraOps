@@ -26,6 +26,7 @@ from backend.app.agent.engines.bus import (
     DomainEvent,
     is_valid_agent_name,
 )
+from backend.app.agent.engines.skills import SkillEngine
 from backend.app.agent.engines.task_worktree import TaskRecord, TaskWorktreeEngine
 from backend.app.agent.tools.filesystem import build_filesystem_tools
 from backend.app.infra.text import extract_message_text
@@ -58,12 +59,14 @@ class TeamEngine:
         bus: AstraBus,
         task_engine: TaskWorktreeEngine,
         background_engine: BackgroundEngine,
+        skill_engine: SkillEngine | None = None,
     ) -> None:
         self.model = model
         self.permissions = permissions
         self.bus = bus
         self.task_engine = task_engine
         self.background_engine = background_engine
+        self.skill_engine = skill_engine
         self._lock = threading.RLock()
         self._workers: dict[tuple[str, str], _Teammate] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -262,7 +265,16 @@ class TeamEngine:
                 worker.approved_version = None
             return f"Submitted plan ({req.request_id}); wait for lead approval."
 
-        tools = [*fs_tools, send_message, claim_next_task, complete_my_task, submit_plan]
+        tools: list[BaseTool] = [*fs_tools, send_message, claim_next_task, complete_my_task, submit_plan]
+        if self.skill_engine is not None:
+            se = self.skill_engine
+
+            @tool
+            def load_skill(name: str) -> str:
+                """Load the full SKILL.md instructions for an installed skill by name."""
+                return se.load_skill(name)
+
+            tools.append(load_skill)
         return [self._guard(worker, target) for target in tools]
 
     def spawn_teammate(self, name: str, prompt: str, *, require_plan: bool = False) -> str:
@@ -296,15 +308,6 @@ class TeamEngine:
         failure: str | None = None
         with self.bus.events.session(worker.thread_id):
             try:
-                graph = create_agent(
-                    model=self.model,
-                    tools=self._build_teammate_tools(worker),
-                    system_prompt=(
-                        f"You are teammate '{name}' collaborating with 'lead'. "
-                        "If a plan is required, submit it and wait before writing, using shell or completing. "
-                        "Use your workspace or worktree for assigned tasks and send findings to lead."
-                    ),
-                )
                 history: list[Any] = [HumanMessage(content=initial_prompt)]
                 while True:
                     with self._lock:
@@ -312,6 +315,22 @@ class TeamEngine:
                         if not stopping:
                             worker.status = "working"
                     if not stopping:
+                        skills_note = ""
+                        if self.skill_engine is not None:
+                            skills_note = (
+                                "\n\nAvailable skills (source in brackets; call load_skill to read full instructions):\n"
+                                f"{self.skill_engine.format_catalog()}"
+                            )
+                        graph = create_agent(
+                            model=self.model,
+                            tools=self._build_teammate_tools(worker),
+                            system_prompt=(
+                                f"You are teammate '{name}' collaborating with 'lead'. "
+                                "If a plan is required, submit it and wait before writing, using shell or completing. "
+                                "Use your workspace or worktree for assigned tasks and send findings to lead."
+                                f"{skills_note}"
+                            ),
+                        )
                         result = await graph.ainvoke({"messages": history}, config={"recursion_limit": 24})
                         history = list(result.get("messages", history))
                         reply = extract_message_text(history[-1]) if history else ""

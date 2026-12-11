@@ -1,14 +1,16 @@
 """SecurityPolicyEngine: Pure safety policy gates plugged into EventBus interceptors & LangGraph interrupt()."""
 from __future__ import annotations
 
+from collections.abc import Callable, Set as AbstractSet
 from pathlib import Path
 import re
 from typing import Any, Literal
 
 from backend.app.agent.engines.bus.events import EventBus, InterceptVerdict
+from backend.app.agent.engines.skills import MAX_SKILL_BODY, MAX_SKILL_DESCRIPTION, SKILL_NAME_RE
 from backend.app.infra.storage import WorkspaceBoundaryError
 from .models import DEFAULT_PERMISSION_MODE, PermissionMode
-from .roles import CONFIRM_TOOLS, FILES, READ_ONLY, STATE_MUTATING_TOOLS, WRITES, file_target, path_kind
+from .roles import CONFIRM_TOOLS, FILES, READ_ONLY, SKILL_TOOLS, STATE_MUTATING_TOOLS, WRITES, file_target, path_kind
 
 DEFAULT_DENY_LIST = (
     "rm -rf /",
@@ -43,10 +45,12 @@ class SecurityPolicyEngine:
         event_bus: EventBus | None = None,
         shell_approval: Literal["always", "destructive_only", "never"] = "destructive_only",
         deny_list: tuple[str, ...] = DEFAULT_DENY_LIST,
+        builtin_skill_names: Callable[[], AbstractSet[str]] | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.shell_approval = shell_approval
         self.deny_list = deny_list
+        self.builtin_skill_names = builtin_skill_names or (lambda: frozenset())
         self.mcp_policies: dict[str, Literal["allow", "confirm", "deny"]] = {}
         self.confirm_tools: set[str] = set(CONFIRM_TOOLS)
         if event_bus is not None:
@@ -67,6 +71,8 @@ class SecurityPolicyEngine:
             return self.shell_approval != "never"
         if tool_name.startswith("mcp__"):
             return self.mcp_policies.get(tool_name, "confirm") == "confirm"
+        if tool_name in SKILL_TOOLS:
+            return True
         if mode == "read_only" and tool_name in STATE_MUTATING_TOOLS:
             return True
         return tool_name in FILES or tool_name.lower() in self.confirm_tools
@@ -118,6 +124,30 @@ class SecurityPolicyEngine:
                 return InterceptVerdict("confirm", "敏感文件只允许单次授权。")
             if tool_name in WRITES and mode == "read_only" and not granted:
                 return InterceptVerdict("escalate" if role == "teammate" else "confirm", "写入文件需要用户授权。")
+
+        if tool_name == "save_skill":
+            if role != "lead":
+                return InterceptVerdict("deny", "Permission denied: only the lead agent may save skills")
+            scope = tool_args.get("scope", "workspace")
+            name = str(tool_args.get("name", "")).strip()
+            desc = " ".join(str(tool_args.get("description", "")).split()).strip()
+            body = str(tool_args.get("body", "")).strip()
+            if scope not in {"workspace", "global"} or not SKILL_NAME_RE.fullmatch(name):
+                return InterceptVerdict("deny", "Permission denied: invalid skill name or scope")
+            if not desc or len(desc) > MAX_SKILL_DESCRIPTION or not body or len(body.encode("utf-8")) > MAX_SKILL_BODY:
+                return InterceptVerdict("deny", "Permission denied: skill description or body out of bounds")
+            if name in self.builtin_skill_names():
+                return InterceptVerdict(
+                    "deny",
+                    f"Permission denied: built-in skill '{name}' is reserved and cannot be overwritten",
+                )
+            if scope == "global":
+                return InterceptVerdict("confirm", "写入全局 skill 会影响本机所有 Agent，需要人工确认。")
+            if mode == "read_only":
+                return InterceptVerdict("confirm", "只读模式下新增工作区 skill 需要用户授权。")
+            if mode == "auto_review":
+                return InterceptVerdict("review", "新增工作区 skill 交由独立审查 Agent 判断。")
+            return InterceptVerdict("allow")
 
         if tool_name.startswith("mcp__"):
             policy = self.mcp_policies.get(tool_name, "confirm")

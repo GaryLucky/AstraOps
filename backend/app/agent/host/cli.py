@@ -11,6 +11,7 @@ import threading
 import time
 
 from backend.app.agent.config import AstraConfig
+from backend.app.agent.host.commands import CommandError, parse_command
 from backend.app.agent.host.runtime import AstraRuntime, TurnOutcome
 from backend.app.agent.host.sessions import list_saved_sessions
 from backend.app.infra.locking import LockBusyError, file_lock
@@ -40,19 +41,36 @@ def _start_stdin_reader() -> asyncio.Queue[str | None]:
     return lines
 
 
+async def _permission_answer(card: dict, ui: TerminalUI, lines: asyncio.Queue[str | None]) -> str:
+    ui.render_interrupt_card(card)
+    options = "y 单次 / N 拒绝"
+    choices = {"y": "once", "yes": "once"}
+    if card.get("grantable"):
+        choices["f"] = "file"
+        options += " / f 授权此文件"
+        if card.get("directory"):
+            choices["t"] = "task"
+            options += " / t 授权此目录及子目录"
+    print(f"  Allow execution? [{options}] ", end="", flush=True)
+    deadline = card.get("expires_at")
+    try:
+        answer = await asyncio.wait_for(lines.get(), max(0, deadline - time.time()) if deadline else None)
+    except TimeoutError:
+        return "denied"
+    if answer is None:
+        lines.put_nowait(None)
+    return choices.get((answer or "").strip().lower(), "denied")
+
+
 async def _handle_interrupts_interactively(
     runtime: AstraRuntime, outcome: TurnOutcome, thread_id: str, ui: TerminalUI,
     stdin_lines: asyncio.Queue[str | None],
 ) -> TurnOutcome:
     while outcome.status == "interrupted" and outcome.pending_interrupts:
         intr = outcome.pending_interrupts[0]["value"]
-        ui.render_interrupt_card(intr)
-        print("  Allow execution? [y/N] ", end="", flush=True)
-        ans = await stdin_lines.get()
-        if ans is None:
-            stdin_lines.put_nowait(None)
-        approved = ans is not None and ans.strip().lower() in {"y", "yes"}
-        outcome = await runtime.resume_interrupt(approved, thread_id=thread_id)
+        answer = await _permission_answer(intr, ui, stdin_lines)
+        decision = {"approved": True, "scope": answer} if answer in {"file", "task"} else answer == "once"
+        outcome = await runtime.resume_interrupt(decision, thread_id=thread_id)
     return outcome
 
 
@@ -78,6 +96,12 @@ async def async_main(argv: list[str] | None = None) -> int:
         help="Include prompts, tool arguments and previews in JSONL traces and /trace",
     )
     parser.add_argument("--no-stream", action="store_true", help="Disable real-time token streaming")
+    parser.add_argument(
+        "--permission-mode",
+        choices=("read_only", "auto", "auto_review"),
+        default=None,
+        help="Initial permission mode for the active session (read_only, auto, auto_review)",
+    )
     args = parser.parse_args(argv)
 
     if args.max_turns < 1 or args.wait_seconds < 0:
@@ -117,9 +141,12 @@ async def _run_cli(args: argparse.Namespace, cfg: AstraConfig) -> int:
     runtime = AstraRuntime(
         cfg,
         default_thread_id=args.thread_id,
+        permission_mode=args.permission_mode,
         console_trace=not args.no_trace,
         trace_content=args.trace_content,
     )
+    if args.permission_mode:
+        runtime.permissions.set_mode(args.thread_id, args.permission_mode)
     ui = TerminalUI(enable_streaming=not args.no_stream)
     runtime.tracer.set_emitter(ui.emit_trace_line)
     ui.attach_bus(runtime.bus.events)
@@ -151,11 +178,36 @@ async def _run_cli(args: argparse.Namespace, cfg: AstraConfig) -> int:
                 runtime, outcome, runtime.default_thread_id, ui, stdin_lines
             )
 
+        async def handle_workers():
+            nonlocal stdin_lines
+            tid = runtime.default_thread_id
+            while pending := runtime.permissions.pending(tid):
+                if stdin_lines is None:
+                    stdin_lines = _start_stdin_reader()
+                card = pending[0]
+                answer = await _permission_answer(card, ui, stdin_lines)
+                runtime.permissions.decide(tid, card["request_id"], answer != "denied", answer)
+
+        async def restore_approval():
+            snapshot = await runtime.session_snapshot(runtime.default_thread_id)
+            if not snapshot.interrupts:
+                return None
+            outcome = TurnOutcome(status="interrupted", pending_interrupts=[
+                {"id": item.id, "value": item.value} for item in snapshot.interrupts
+            ])
+            return await handle_interrupts(outcome)
+
         if args.prompt:
+            if restored := await restore_approval():
+                ui.print_outcome(restored)
+                if restored.status == "defer":
+                    print("上一请求仍在执行，本次输入未提交。")
+                    return 2
             outcome = await runtime.submit(args.prompt, thread_id=runtime.default_thread_id)
             outcome = await handle_interrupts(outcome)
             deadline = time.monotonic() + args.wait_seconds
             while outcome.status == "defer" and time.monotonic() < deadline:
+                await handle_workers()
                 await runtime.bus.ingress.await_pending(runtime.default_thread_id, timeout=0.25)
                 polled = await runtime.poll_ingress(thread_id=runtime.default_thread_id)
                 if polled is not None:
@@ -170,9 +222,12 @@ async def _run_cli(args: argparse.Namespace, cfg: AstraConfig) -> int:
             trace_file=runtime.tracer.trace_path(runtime.default_thread_id),
         )
         stdin_lines = _start_stdin_reader()
+        if restored := await restore_approval():
+            ui.print_outcome(restored)
         print(ui.prompt_string(runtime.default_thread_id), end="", flush=True)
 
         while True:
+            await handle_workers()
             try:
                 line = stdin_lines.get_nowait()
             except asyncio.QueueEmpty:
@@ -187,20 +242,21 @@ async def _run_cli(args: argparse.Namespace, cfg: AstraConfig) -> int:
 
             if line is None or line.strip().lower() in {"/exit", "exit", "q"}:
                 return 0
-            if line.strip().lower() == "/stream on":
-                ui.enable_streaming = True
-                ui.print_outcome(TurnOutcome(status="command", reply_text="Live token streaming: ON"))
+            try:
+                command = parse_command(line)
+            except CommandError as exc:
+                ui.print_outcome(TurnOutcome(status="command", reply_text=str(exc)))
                 print(ui.prompt_string(runtime.default_thread_id), end="", flush=True)
                 continue
-            if line.strip().lower() == "/stream off":
-                ui.enable_streaming = False
-                ui.print_outcome(TurnOutcome(status="command", reply_text="Live token streaming: OFF"))
-                print(ui.prompt_string(runtime.default_thread_id), end="", flush=True)
-                continue
-            if line.strip():
+            if command and command.name == "stream":
+                ui.enable_streaming = command.arg == "on"
+                ui.print_outcome(TurnOutcome(status="command", reply_text=f"Live token streaming: {command.arg.upper()}"))
+            elif line.strip():
                 outcome = await runtime.submit(line, thread_id=runtime.default_thread_id)
                 outcome = await handle_interrupts(outcome)
                 ui.print_outcome(outcome, query_hint=line)
+                if command and command.name == "use" and (restored := await restore_approval()):
+                    ui.print_outcome(restored)
             print(ui.prompt_string(runtime.default_thread_id), end="", flush=True)
     except (KeyboardInterrupt, EOFError):
         return 130

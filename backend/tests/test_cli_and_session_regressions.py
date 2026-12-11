@@ -101,10 +101,12 @@ async def test_traces_are_isolated_by_session(tmp_path, trace_content):
     first, second = "release/2026", "Release/2026"
     runtime = AstraRuntime(
         AstraConfig(workspace=tmp_path), worker_model=worker, default_thread_id=first,
+        permission_mode="read_only",
         trace_content=trace_content,
     )
     try:
-        await runtime.submit("sample private prompt")
+        assert (await runtime.submit("sample private prompt")).status == "interrupted"
+        await runtime.resume_interrupt(True)
         job = runtime.cron.schedule("* * * * *", "sample scheduled prompt", durable=False)
         await runtime.switch_session(second)
         runtime.cron.tick()

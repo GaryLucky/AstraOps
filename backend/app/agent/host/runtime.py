@@ -17,16 +17,22 @@ from backend.app.agent.engines.background import BackgroundEngine
 from backend.app.agent.engines.bus import AstraBus
 from backend.app.agent.engines.compaction import CompactionEngine
 from backend.app.agent.engines.cron import CronEngine
-from backend.app.agent.engines.hooks_policy import SecurityPolicyEngine
+from backend.app.agent.engines.hooks_policy import (
+    PermissionBroker,
+    PermissionMode,
+    PermissionReviewer,
+    SecurityPolicyEngine,
+)
 from backend.app.agent.engines.mcp import MCPEngine
 from backend.app.agent.engines.memory import MemoryEngine
 from backend.app.agent.engines.skills import SkillEngine
 from backend.app.agent.engines.task_worktree import TaskWorktreeEngine
-from backend.app.agent.graphs.goal_node import CLEAR_ALIASES, GoalEngine, PromptGoalEvaluator
+from backend.app.agent.graphs.goal_node import GoalEngine, PromptGoalEvaluator
 from backend.app.agent.graphs.main_graph import build_main_agent_graph
 from backend.app.agent.graphs.subagent import SubagentEngine
 from backend.app.agent.graphs.team_graph import TeamEngine
 from backend.app.agent.graphs.workflow_graph import WorkflowEngine
+from backend.app.agent.host.commands import CommandError, continuation_target, help_text, parse_command
 from backend.app.agent.host.sessions import format_session_row, format_sessions
 from backend.app.infra.checkpointer import DurableSqliteSaver
 from backend.app.infra.locking import file_lock
@@ -59,10 +65,12 @@ class AstraRuntime:
         *,
         worker_model: BaseChatModel | None = None,
         evaluator_model: BaseChatModel | None = None,
+        reviewer_model: BaseChatModel | None = None,
         fallback_model: BaseChatModel | None = None,
         aux_model: BaseChatModel | None = None,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
-        shell_approval: Literal["always", "destructive_only", "never"] = "destructive_only",
+        shell_approval: Literal["always", "destructive_only", "never"] = "always",
+        permission_mode: PermissionMode | None = None,
         default_thread_id: str = "default",
         console_trace: bool = False,
         trace_content: bool = False,
@@ -112,6 +120,21 @@ class AstraRuntime:
             aux_model
             if aux_model is not None
             else (None if isinstance(self.worker_model, ScriptedChatModel) else self.worker_model)
+        )
+        self.reviewer_model = (
+            reviewer_model
+            if reviewer_model is not None
+            else (
+                build_chat_model(
+                    config.reviewer_model_id,
+                    provider=config.provider,
+                    api_key=config.api_key,
+                    base_url=config.base_url,
+                    max_tokens=1024,
+                )
+                if config.reviewer_model_id
+                else (None if isinstance(self.evaluator_model, ScriptedChatModel) else self.evaluator_model)
+            )
         )
 
         # 1. Bus Engine (#1) + Durable Call-Chain Flight Recorder
@@ -163,7 +186,14 @@ class AstraRuntime:
             block_cap=config.goal_block_cap,
             event_bus=self.bus.events,
         )
+        self.permissions = PermissionBroker(
+            self.bus,
+            self.tasks,
+            default_mode=permission_mode or config.default_permission_mode,
+            reviewer=PermissionReviewer(self.reviewer_model),
+        )
         self.team = TeamEngine(
+            permissions=self.permissions,
             model=self.worker_model,
             bus=self.bus,
             task_engine=self.tasks,
@@ -190,6 +220,7 @@ class AstraRuntime:
 
         # 13. Main LangGraph (#13)
         self.graph = build_main_agent_graph(
+            permissions=self.permissions,
             config=self.config,
             worker_model=self.worker_model,
             fallback_model=self.fallback_model,
@@ -203,7 +234,7 @@ class AstraRuntime:
             mcp_engine=self.mcp,
             base_tools_provider=lambda: list(self._base_tools),
             has_active_teammates=self.team.has_active_workers,
-            requires_approval_intent=self.policy.requires_approval_intent,
+            requires_approval_intent=lambda name, mode="auto": self.policy.requires_approval_intent(name, mode=mode),
             on_cron_acknowledged=self.cron.acknowledge,
             checkpointer=self.checkpointer,
             store=self.memory.store,
@@ -295,6 +326,8 @@ class AstraRuntime:
         if not clean:
             raise ValueError("thread_id cannot be empty")
         snap = await self.graph.aget_state(self._run_config(clean))
+        if self.default_thread_id != clean:
+            self.permissions.invalidate(lambda ctx: ctx.thread_id == self.default_thread_id)
         self.default_thread_id = clean
         self.bus.default_thread_id = clean
         self.tracer.select_console_session(clean)
@@ -325,6 +358,8 @@ class AstraRuntime:
             if isinstance(m, AIMessage) and extract_message_text(m).strip()
         ]
         status = "interrupted" if interrupts else str(vals.get("status", "allow"))
+        if status not in {"defer", "interrupted", "running"}:
+            self.permissions.end(cfg["configurable"]["thread_id"])
         return TurnOutcome(
             status=status,
             reply_text="\n\n".join(new_ai_texts),
@@ -337,31 +372,46 @@ class AstraRuntime:
     async def submit(self, query: str, *, thread_id: str | None = None) -> TurnOutcome:
         tid = thread_id or self.default_thread_id
         with self.bus.events.session(tid):
-            return await self._submit(query, tid)
+            try:
+                return await self._submit(query, tid)
+            except CommandError as exc:
+                return TurnOutcome(status="command", reply_text=str(exc))
 
     async def _submit(self, query: str, thread_id: str) -> TurnOutcome:
         cfg = self._run_config(thread_id)
         stripped = query.strip()
+        command = parse_command(stripped)
+        name = command.name if command else None
+        arg = command.arg if command else ""
         cur = await self.get_state_values(thread_id)
         cur_tokens = int(cur.get("token_usage", 0))
         cur_goal = cur.get("goal_active")
         cur_events = list(cur.get("goal_events", []))
         prev_count = len(cur.get("messages", []))
 
-        if stripped == "/goal":
+        if name == "permissions":
+            text = self.permissions.describe(thread_id, arg)
+            snap = await self.session_snapshot(thread_id)
+            if snap.interrupts:
+                text += f"\n主代理等待审批 · {snap.interrupts[0].value['tool']}"
+            return TurnOutcome(status="command", reply_text=text, tokens=cur_tokens)
+        if name == "help":
+            return TurnOutcome(status="command", reply_text=help_text(), tokens=cur_tokens)
+        if name in {"stream", "exit"}:
+            raise CommandError(f"/{name} 请在交互式终端使用。")
+        if name == "goal" and not arg:
             return TurnOutcome(
                 status="command",
                 reply_text=self.goal.format_status(cur_goal, cur_events, cur_tokens),
                 tokens=cur_tokens,
             )
 
-        if stripped.startswith("/goal "):
-            arg = stripped[6:].strip()
-            if arg.lower() in CLEAR_ALIASES:
+        if command and name == "goal":
+            if command.clears_goal:
                 if cur_goal is None:
                     return TurnOutcome(status="command", reply_text="No goal set", tokens=cur_tokens)
                 new_events = self.goal.record_event(
-                    cur_events, cur_goal, active=False, met=False, failed=False, reason="cleared"
+                    cur_events, cur_goal, active=False, met=False, failed=False, reason="cleared", tokens=cur_tokens
                 )
                 await self.graph.aupdate_state(
                     cfg,
@@ -375,15 +425,18 @@ class AstraRuntime:
 
             if cur_goal is not None:
                 cur_events = self.goal.record_event(
-                    cur_events, cur_goal, active=False, met=False, failed=False, reason="replaced by a new goal"
+                    cur_events, cur_goal, active=False, met=False, failed=False,
+                    reason="replaced by a new goal", tokens=cur_tokens,
                 )
+            message_id = str(uuid4())
             new_goal = self.goal.make_goal_state(arg, cur_tokens)
+            new_goal["message_id"] = message_id
             cur_events = self.goal.record_event(
                 cur_events, new_goal, active=True, met=False, failed=False, reason="goal set"
             )
-            message_id = str(uuid4())
+            await self.bus.events.apublish("goal.progress", cur_events[-1], source="host", ephemeral=True)
             input_state: dict[str, Any] = {
-                "messages": [HumanMessage(content=arg, id=message_id)],
+                "messages": [HumanMessage(content=arg, id=message_id, response_metadata={"astra_command": stripped})],
                 "active_message_id": message_id,
                 "active_request": arg,
                 "turn_trigger": "user",
@@ -401,49 +454,46 @@ class AstraRuntime:
             await self.graph.ainvoke(input_state, cfg)
             return await self._extract_outcome(cfg, prev_count)
 
-        if stripped in {"/sessions", "/threads"}:
+        if name == "sessions":
             return TurnOutcome(
                 status="command",
                 reply_text=await self.list_sessions_summary(),
                 tokens=cur_tokens,
             )
-        if stripped.startswith(("/use ", "/resume ")):
-            target_tid = stripped.split(maxsplit=1)[1].strip()
-            msg = await self.switch_session(target_tid)
+        if name == "use":
+            msg = await self.switch_session(arg)
             return TurnOutcome(status="command", reply_text=msg)
-        if stripped == "/new" or stripped.startswith("/new "):
+        if name == "new":
             import secrets as _secrets
 
-            parts = stripped.split(maxsplit=1)
-            fresh_tid = parts[1].strip() if len(parts) > 1 and parts[1].strip() else f"session_{_secrets.token_hex(3)}"
+            fresh_tid = arg or f"session_{_secrets.token_hex(3)}"
             msg = await self.switch_session(fresh_tid)
             return TurnOutcome(status="command", reply_text=msg)
-        if stripped == "/history" or stripped.startswith("/history "):
-            parts = stripped.split(maxsplit=1)
-            n = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else 10
+        if name == "history":
+            n = int(arg or 10)
             return TurnOutcome(
                 status="command",
                 reply_text=await self.format_history(thread_id, limit=n),
                 tokens=cur_tokens,
             )
 
-        if stripped == "/trace":
+        if name == "trace" and not arg:
             return TurnOutcome(
                 status="command",
                 reply_text=self.tracer.format_recent_summary(thread_id),
                 tokens=cur_tokens,
             )
-        if stripped == "/trace on":
+        if name == "trace" and arg == "on":
             self.tracer.set_console_enabled(True)
             return TurnOutcome(status="command", reply_text="Live call-chain console trace: ON", tokens=cur_tokens)
-        if stripped == "/trace off":
+        if name == "trace" and arg == "off":
             self.tracer.set_console_enabled(False)
             return TurnOutcome(status="command", reply_text="Live call-chain console trace: OFF", tokens=cur_tokens)
-        if stripped == "/graph":
+        if name == "graph":
             mermaid_txt = self.graph.get_graph().draw_mermaid()
             return TurnOutcome(status="command", reply_text=mermaid_txt, tokens=cur_tokens)
 
-        if stripped == "/status":
+        if name == "status":
             st = cur.get("status", "idle")
             turns = cur.get("turn_count", 0)
             g_txt = self.goal.format_status(cur_goal, cur_events, cur_tokens)
@@ -454,11 +504,13 @@ class AstraRuntime:
                 tokens=cur_tokens,
             )
 
-        if stripped == "/continue":
-            if cur_goal:
-                prompt_text = f"Continue the active goal: {cur_goal['condition']}"
-            else:
-                prompt_text = f"Continue the previous request: {cur.get('active_request', '')}"
+        active_request = stripped
+        if name == "continue":
+            active_request = continuation_target(cur)
+            if not active_request:
+                raise CommandError("当前会话没有可继续的目标或请求，请先发送任务。")
+            kind = "active goal" if cur_goal else "previous request"
+            prompt_text = f"Continue the {kind}: {active_request}"
         else:
             prompt_text = stripped
 
@@ -468,9 +520,12 @@ class AstraRuntime:
         )
         await self.graph.ainvoke(
             {
-                "messages": [HumanMessage(content=prompt_text, id=message_id)],
+                "messages": [HumanMessage(
+                    content=prompt_text, id=message_id,
+                    response_metadata={"astra_command": stripped} if command else {},
+                )],
                 "active_message_id": message_id,
-                "active_request": prompt_text,
+                "active_request": active_request,
                 "turn_trigger": "user",
                 "turn_count": 0,
                 "max_turns": self.config.max_turns,
@@ -488,7 +543,15 @@ class AstraRuntime:
         cfg = self._run_config(thread_id)
         cur = await self.get_state_values(thread_id)
         prev_count = len(cur.get("messages", []))
-        payload = approved if isinstance(approved, dict) else {"approved": bool(approved)}
+        snap = await self.graph.aget_state(cfg)
+        if not snap.interrupts:
+            raise ValueError("No pending approval")
+        pending = snap.interrupts[0].value
+        payload = dict(approved) if isinstance(approved, dict) else {"approved": bool(approved)}
+        if payload.get("request_id", pending.get("request_id")) != pending.get("request_id"):
+            raise ValueError("Stale approval")
+        payload.update(request_id=pending.get("request_id"), fingerprint=pending.get("fingerprint"))
+        self.permissions.begin(cfg["configurable"]["thread_id"], cur.get("active_message_id", ""))
         with self.bus.events.session(cfg["configurable"]["thread_id"]):
             await self.graph.ainvoke(Command(resume=payload), cfg)
         return await self._extract_outcome(cfg, prev_count)
@@ -525,4 +588,5 @@ class AstraRuntime:
             cleanup.callback(self.background.stop_all)
             cleanup.push_async_callback(self.cron.stop)
             cleanup.callback(self.tracer.close)
+            cleanup.callback(self.permissions.close)
             cleanup.push_async_callback(self.team.aclose)

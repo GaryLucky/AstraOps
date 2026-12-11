@@ -11,10 +11,12 @@ from langgraph.types import StateSnapshot
 
 from backend.app.agent.graphs.state import is_internal_message
 from backend.app.agent.host import AstraRuntime, TurnOutcome
+from backend.app.agent.host.commands import CommandError, continuation_target, parse_command
 from backend.app.infra.text import extract_message_text, message_role
 
 from ...core.errors import APIError
 from .activity import read_activity
+from .commands import CommandLog, command_card, goal_panels
 from .schemas import Approval, Message, Outcome, Session, SessionSummary, TurnPlan, TurnResult
 
 
@@ -25,6 +27,7 @@ IMMEDIATE_INGRESS = {"cron.fired", "team.message"}
 class ChatService:
     def __init__(self, runtime: AstraRuntime) -> None:
         self.runtime = runtime
+        self.command_log = CommandLog(runtime.workspace)
         self._operation = asyncio.Lock()
         self._worker_task: asyncio.Task[None] | None = None
         self._worker_running = False
@@ -129,10 +132,12 @@ class ChatService:
             intent=intent,
             reason=value["reason"],
             args=value["args"],
+            **{k: value[k] for k in ("request_id", "actor", "role", "cwd", "task_id", "version", "target",
+                                      "grantable", "directory", "sensitive", "diff", "created", "review_note") if k in value},
         )
 
-    async def _session(self, thread_id: str, snapshot: StateSnapshot, *, include_activity: bool = True) -> Session:
-        state = snapshot.values
+    @staticmethod
+    def _visible_messages(state: dict) -> tuple[list[Message], list[str | None]]:
         messages = []
         message_ids = []
         for item in state.get("messages", []):
@@ -143,17 +148,29 @@ class ChatService:
             if role in {"user", "assistant"} and content.strip():
                 if role == "assistant" and content.startswith("[Error] "):
                     content = "模型请求失败，请检查服务日志。"
+                if role == "user":
+                    content = getattr(item, "response_metadata", {}).get("astra_command", content)
                 messages.append(Message(role=role, content=content))
-                message_ids.append(getattr(item, "id", None) if role == "user" else None)
-        title = next((" ".join(msg.content.split())[:72] for msg in messages if msg.role == "user"), "新会话")
+                message_ids.append(getattr(item, "id", None))
+        return messages, message_ids
+
+    async def _session(self, thread_id: str, snapshot: StateSnapshot, *, include_activity: bool = True) -> Session:
+        state = snapshot.values
+        messages, message_ids = self._visible_messages(state)
+        default_title = "新会话" if thread_id.startswith("web_") else thread_id
+        title = next((" ".join(msg.content.split())[:72] for msg in messages if msg.role == "user"), default_title)
         approval = self._approval(snapshot)
         activity = []
         plans = []
+        commands = []
+        goals = []
         if include_activity:
+            commands = await asyncio.to_thread(self.command_log.read, thread_id, message_ids[-100:])
             message_indexes = {mid: index for index, mid in enumerate(message_ids[-100:]) if mid}
             activity = await asyncio.to_thread(
                 read_activity, self.runtime.tracer.trace_path(thread_id), thread_id, message_indexes,
             )
+            goals = goal_panels(state, message_indexes)
             saved_plans = state.get("todo_plans", {})
             plans = [
                 TurnPlan.model_validate({"message_index": index, "items": saved_plans[mid]})
@@ -168,6 +185,7 @@ class ChatService:
             message_count=len(messages),
             messages=messages[-100:],
             goal=(state.get("goal_active") or {}).get("condition"),
+            permission_mode=self.runtime.permissions.get_mode(thread_id),
             pending_approval=approval,
             scheduled_jobs=self.runtime.cron.count_for_thread(thread_id),
             team_sync=self.runtime.team.has_live_workers(thread_id) or (
@@ -176,6 +194,8 @@ class ChatService:
             ),
             activity=activity,
             plans=plans,
+            commands=commands,
+            goals=goals,
         )
 
     async def detail(self, thread_id: str) -> Session:
@@ -188,46 +208,88 @@ class ChatService:
             sessions.append(SessionSummary.model_validate(session.model_dump()))
         return sessions
 
-    async def create(self) -> Session:
-        thread_id = f"web_{uuid4().hex}"
+    async def create(self, name: str = "") -> Session:
+        thread_id = name or f"web_{uuid4().hex}"
+        if name and (await self.runtime.session_snapshot(name)).created_at is not None:
+            raise APIError(409, "SESSION_EXISTS", "会话 ID 已存在，请用 /use 打开。")
         await self.runtime.initialize_session(thread_id)
         return await self.detail(thread_id)
 
     async def _result(self, thread_id: str, result: TurnOutcome | None) -> TurnResult:
         snapshot = await self._snapshot(thread_id)
         outcome = None
+        if result is not None and (pending := self._approval(snapshot)):
+            await self.runtime.bus.events.apublish(
+                "chat.approval_wait", {"tool": pending.tool}, source="web", thread_id=thread_id,
+            )
+        session = await self._session(thread_id, snapshot)
         if result is not None:
+            reply_text = result.reply_text
+            if result.status == "error":
+                reply_text = "模型请求失败，请检查服务日志。"
+                if session.goals and session.goals[-1].events[-1].state == "error":
+                    reply_text = session.goals[-1].events[-1].reason
             outcome = Outcome(
                 status=result.status, tokens=result.tokens, turns=result.turns,
-                reply_text=result.reply_text if result.status != "error" else "模型请求失败，请检查服务日志。",
+                reply_text=reply_text,
             )
-            pending = self._approval(snapshot)
-            if pending:
-                await self.runtime.bus.events.apublish(
-                    "chat.approval_wait", {"tool": pending.tool}, source="web", thread_id=thread_id,
-                )
-        return TurnResult(session=await self._session(thread_id, snapshot), outcome=outcome)
+        return TurnResult(session=session, outcome=outcome)
 
     async def chat(self, thread_id: str, prompt: str) -> TurnResult:
-        snapshot = await self._snapshot(thread_id)
-        if snapshot.interrupts:
-            raise APIError(409, "APPROVAL_REQUIRED", "请先处理当前工具审批。")
-        if prompt.startswith("/") and (
-            prompt not in {"/goal", "/status", "/continue"} and not prompt.startswith("/goal ")
-        ):
-            raise APIError(422, "INVALID_REQUEST", "网页支持 /goal、/status 和 /continue。")
-        return await self._result(thread_id, await self.runtime.submit(prompt, thread_id=thread_id))
+        try:
+            command = parse_command(prompt, web=True)
+        except CommandError as exc:
+            raise APIError(422, "INVALID_REQUEST", str(exc)) from exc
 
-    async def approve(self, thread_id: str, interrupt_id: str, approved: bool) -> TurnResult:
+        # Navigation is scoped to the requesting browser, including on a fresh installation.
+        if command and command.name == "new":
+            thread_id = (await self.create(command.arg)).thread_id
+        elif command and command.name == "use":
+            thread_id = command.arg
+        elif not thread_id:
+            raise APIError(422, "INVALID_REQUEST", "请选择会话。")
+        snapshot = await self._snapshot(thread_id)
+        state = snapshot.values
+        if not command or command.runs_model or command.clears_goal:
+            if snapshot.interrupts:
+                raise APIError(409, "APPROVAL_REQUIRED", "请先处理当前工具审批。")
+            if state.get("status") == "defer":
+                raise APIError(409, "PENDING_WORK", "请等待后台任务完成。")
+            if command and command.name == "continue" and not continuation_target(state):
+                raise APIError(422, "INVALID_REQUEST", "当前会话没有可继续的目标或请求，请先发送任务。")
+            result = await self.runtime.submit(prompt, thread_id=thread_id)
+            if not command or not command.clears_goal:
+                return await self._result(thread_id, result)
+            snapshot = await self._snapshot(thread_id)
+
+        session = await self._session(thread_id, snapshot)
+        card = await command_card(
+            command, prompt, session, turns=state.get("turn_count", 0), cleared=bool(state.get("goal_active")),
+            model_id=self.runtime.config.model_id,
+            permissions=self.runtime.permissions,
+            list_sessions=self.sessions, get_graph=self.runtime.graph.get_graph,
+        )
+        session.permission_mode = self.runtime.permissions.get_mode(thread_id)
+        _, ids = self._visible_messages(snapshot.values)
+        await asyncio.to_thread(self.command_log.append, thread_id, ids[-1] if ids else None, card)
+        session.commands = await asyncio.to_thread(self.command_log.read, thread_id, ids[-100:])
+        return TurnResult(session=session, outcome=Outcome(
+            status="command", reply_text=card.mermaid or card.summary, tokens=session.tokens, turns=0,
+        ))
+
+    async def approve(self, thread_id: str, interrupt_id: str, approved: bool, scope: str = "once") -> TurnResult:
         snapshot = await self._snapshot(thread_id)
         pending = self._approval(snapshot)
         if pending is None or pending.id != interrupt_id:
             raise APIError(409, "STALE_APPROVAL", "该审批已变化，请刷新会话。")
+        if approved and scope != "once" and not pending.grantable:
+            raise APIError(422, "INVALID_SCOPE", "该操作只能单次批准。")
         await self.runtime.bus.events.apublish(
             "chat.approval_decision", {"tool": pending.tool, "action": "allow" if approved else "deny"},
             source="web", thread_id=thread_id,
         )
-        return await self._result(thread_id, await self.runtime.resume_interrupt(approved, thread_id=thread_id))
+        return await self._result(thread_id, await self.runtime.resume_interrupt(
+            {"approved": approved, "scope": scope}, thread_id=thread_id))
 
     async def poll(self, thread_id: str) -> TurnResult:
         snapshot = await self._snapshot(thread_id)

@@ -76,6 +76,12 @@ class TaskWorktreeEngine:
             )
         return ver
 
+    def assignment_snapshot(self, owner: str) -> tuple[str | None, int, Path]:
+        with self._mem_lock:
+            info = self._assignments.get(owner)
+            return (str(info["task_id"]) if info else None,
+                    self._versions.get(owner, 0), self.cwd_for_owner(owner))
+
     def assignment_version(self, owner: str) -> int:
         with self._mem_lock:
             return self._versions.get(owner, 0)
@@ -167,8 +173,20 @@ class TaskWorktreeEngine:
             if status is not None:
                 if status not in {"pending", "in_progress", "completed"}:
                     raise ValueError(f"Invalid task status: {status}")
+                if status == "completed":
+                    if self.incomplete_dependencies(task):
+                        raise ValueError("Cannot complete task with unfinished dependencies")
+                    if self.can_complete_gate:
+                        ok, reason = self.can_complete_gate(task.owner or "agent", task)
+                        if not ok:
+                            raise PermissionError(reason)
                 task.status = status
             self.save_task(task)
+            if task.owner and self.assignment_snapshot(task.owner)[0] == task.id:
+                if task.status != "in_progress":
+                    self.release_assignment(task.owner)
+                elif add_blocked_by:
+                    self._advance_version(task.owner)
             return task
 
     def incomplete_dependencies(self, task: TaskRecord) -> list[str]:
@@ -233,7 +251,9 @@ class TaskWorktreeEngine:
 
     def release_assignment(self, owner: str) -> None:
         with self._mem_lock:
-            self._assignments.pop(owner, None)
+            if not self._assignments.pop(owner, None):
+                return
+            self._versions[owner] = self._versions.get(owner, 0) + 1
         if self.event_bus:
             self.event_bus.publish(
                 "task.assignment_released", {"owner": owner}, source="task_worktree"
@@ -260,6 +280,7 @@ class TaskWorktreeEngine:
             if task.owner and task.status == "in_progress":
                 with self._mem_lock:
                     self._assignments[task.owner] = {"task_id": task.id, "cwd": wt_path}
+                self._advance_version(task.owner)
         if self.event_bus:
             self.event_bus.publish(
                 "worktree.created", {"name": name, "task_id": task_id, "path": str(wt_path)}, source="task_worktree"

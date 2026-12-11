@@ -6,7 +6,9 @@ import re
 from typing import Any, Literal
 
 from backend.app.agent.engines.bus.events import EventBus, InterceptVerdict
-from backend.app.infra.storage import WorkspaceBoundaryError, safe_workspace_path
+from backend.app.infra.storage import WorkspaceBoundaryError
+from .models import DEFAULT_PERMISSION_MODE, PermissionMode
+from .roles import CONFIRM_TOOLS, FILES, READ_ONLY, STATE_MUTATING_TOOLS, WRITES, file_target, path_kind
 
 DEFAULT_DENY_LIST = (
     "rm -rf /",
@@ -46,7 +48,7 @@ class SecurityPolicyEngine:
         self.shell_approval = shell_approval
         self.deny_list = deny_list
         self.mcp_policies: dict[str, Literal["allow", "confirm", "deny"]] = {}
-        self.confirm_tools: set[str] = set()
+        self.confirm_tools: set[str] = set(CONFIRM_TOOLS)
         if event_bus is not None:
             event_bus.register_interceptor("pre_tool_use", self.evaluate_tool_context, priority=10)
 
@@ -57,13 +59,20 @@ class SecurityPolicyEngine:
         """Mark named tools as approval-gated so their LLM schemas include `intent`."""
         self.confirm_tools.update(name.lower() for name in tool_names if name)
 
-    def requires_approval_intent(self, tool_name: str) -> bool:
-        """Return True if calling `tool_name` may require human confirmation."""
+    def requires_approval_intent(
+        self, tool_name: str, *, mode: PermissionMode = DEFAULT_PERMISSION_MODE
+    ) -> bool:
+        """Return True if calling `tool_name` under `mode` may require human or AI review."""
         if tool_name == "bash":
             return self.shell_approval != "never"
         if tool_name.startswith("mcp__"):
             return self.mcp_policies.get(tool_name, "confirm") == "confirm"
-        return tool_name.lower() in self.confirm_tools
+        if mode == "read_only" and tool_name in STATE_MUTATING_TOOLS:
+            return True
+        return tool_name in FILES or tool_name.lower() in self.confirm_tools
+
+    def _gated_action(self, mode: PermissionMode) -> Literal["review", "confirm"]:
+        return "review" if mode == "auto_review" else "confirm"
 
     def evaluate_tool_call(
         self,
@@ -71,9 +80,14 @@ class SecurityPolicyEngine:
         tool_args: dict[str, Any],
         *,
         effective_root: Path | None = None,
+        role: str = "lead",
+        granted: bool = False,
+        mode: PermissionMode = DEFAULT_PERMISSION_MODE,
     ) -> InterceptVerdict:
         root = (effective_root or self.workspace).resolve()
 
+        if role == "subagent" and tool_name not in READ_ONLY:
+            return InterceptVerdict("deny", "Permission denied: read-only subagent")
         if tool_name == "bash":
             command = tool_args.get("command")
             if not isinstance(command, str) or not command.strip():
@@ -82,23 +96,28 @@ class SecurityPolicyEngine:
             for pattern in self.deny_list:
                 if pattern.lower() in lowered:
                     return InterceptVerdict("deny", f"Permission denied: '{pattern.strip()}' is on the deny list")
-            if self.shell_approval == "always" or (
+            if role == "teammate" or self.shell_approval == "always" or (
                 self.shell_approval == "destructive_only" and is_destructive_command(command)
             ):
                 return InterceptVerdict(
-                    "confirm",
-                    f"Approval required for shell command: {command}",
-                    metadata={"tool": tool_name, "command": command},
+                    self._gated_action(mode),
+                    "Shell 可访问主机资源，每次执行都需确认。",
                 )
 
-        if tool_name in {"read_file", "write_file", "edit_file"}:
+        if tool_name in FILES:
             raw_path = tool_args.get("path")
             if not isinstance(raw_path, str) or not raw_path.strip():
                 return InterceptVerdict("deny", "Permission denied: file path must be a non-empty string")
             try:
-                safe_workspace_path(root, raw_path)
+                target = file_target(root, raw_path, read_only=role == "subagent")
             except WorkspaceBoundaryError:
                 return InterceptVerdict("deny", f"Permission denied: path '{raw_path}' is outside the workspace")
+            except (OSError, ValueError, RuntimeError):
+                return InterceptVerdict("deny", "Permission denied: protected or invalid file")
+            if path_kind(root, target) == "sensitive":
+                return InterceptVerdict("confirm", "敏感文件只允许单次授权。")
+            if tool_name in WRITES and mode == "read_only" and not granted:
+                return InterceptVerdict("escalate" if role == "teammate" else "confirm", "写入文件需要用户授权。")
 
         if tool_name.startswith("mcp__"):
             policy = self.mcp_policies.get(tool_name, "confirm")
@@ -106,16 +125,26 @@ class SecurityPolicyEngine:
                 return InterceptVerdict("deny", f"Permission denied: MCP tool '{tool_name}' is blocked by host policy")
             if policy == "confirm":
                 return InterceptVerdict(
-                    "confirm",
+                    self._gated_action(mode),
                     f"Approval required for MCP tool: {tool_name}",
                     metadata={"tool": tool_name, "args": tool_args},
                 )
 
+        if mode == "read_only" and tool_name in STATE_MUTATING_TOOLS:
+            return InterceptVerdict("confirm", f"只读模式下执行 {tool_name} 需要用户授权。")
+
+        if tool_name.lower() in self.confirm_tools:
+            return InterceptVerdict(self._gated_action(mode), f"请确认执行 {tool_name}。")
         return InterceptVerdict("allow")
 
     def evaluate_tool_context(self, context: dict[str, Any]) -> InterceptVerdict:
+        raw_mode = context.get("mode")
+        mode: PermissionMode = raw_mode if raw_mode in {"read_only", "auto", "auto_review"} else DEFAULT_PERMISSION_MODE
         return self.evaluate_tool_call(
             tool_name=str(context.get("name", "")),
             tool_args=dict(context.get("args", {}) or {}),
             effective_root=context.get("cwd"),
+            role=context.get("role", "lead"),
+            granted=bool(context.get("granted")),
+            mode=mode,
         )

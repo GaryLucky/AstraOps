@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import logging
 import threading
@@ -12,7 +12,12 @@ from uuid import uuid4
 from langchain.agents import create_agent
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool, StructuredTool, tool
+from pydantic import create_model
+
+from backend.app.agent.engines.hooks_policy import PermissionBroker
+from backend.app.agent.engines.hooks_policy.roles import WRITES
+from backend.app.agent.tools.filesystem import execution_scope
 
 from backend.app.agent.engines.background import BackgroundEngine
 from backend.app.agent.engines.bus import (
@@ -35,7 +40,9 @@ class _Teammate:
     thread_id: str
     instance: str
     require_plan: bool
-    status: Literal["working", "idle", "stopping", "stopped"] = "working"
+    prompt: str = ""
+    status: Literal["working", "waiting_permission", "idle", "stopping", "stopped"] = "working"
+    waiting: int = 0
     plan_request: str | None = None
     approved_version: int | None = None
 
@@ -47,11 +54,13 @@ class TeamEngine:
         self,
         *,
         model: BaseChatModel,
+        permissions: PermissionBroker,
         bus: AstraBus,
         task_engine: TaskWorktreeEngine,
         background_engine: BackgroundEngine,
     ) -> None:
         self.model = model
+        self.permissions = permissions
         self.bus = bus
         self.task_engine = task_engine
         self.background_engine = background_engine
@@ -92,7 +101,7 @@ class TeamEngine:
         with self._lock:
             return any(
                 (thread_id is None or worker.thread_id == thread_id)
-                and (worker.status in {"working", "stopping"}
+                and (worker.status in {"working", "waiting_permission", "stopping"}
                      or (worker.status == "idle" and self.bus.mailbox.peek(worker.instance)))
                 for worker in self._workers.values()
             )
@@ -127,7 +136,7 @@ class TeamEngine:
 
     def _recipient(self, thread_id: str, name: str) -> _Teammate | None:
         worker = self._workers.get((thread_id, name))
-        return worker if worker and worker.status in {"working", "idle"} else None
+        return worker if worker and worker.status in {"working", "waiting_permission", "idle"} else None
 
     def _send_message(self, name: str, content: str, *, sender: _Teammate | None = None) -> str:
         thread_id = sender.thread_id if sender else self._thread_id()
@@ -141,12 +150,79 @@ class TeamEngine:
                 self._send_to_worker(sender.name if sender else "lead", worker, content)
         return f"Queued message for {name}"
 
+    def _guard(self, worker: _Teammate, target: BaseTool) -> BaseTool:
+        schema = create_model(f"Guarded_{target.name}", __base__=target.get_input_schema(),
+                              intent=(str | None, None))
+
+        def ready(ctx) -> bool:
+            with self._lock:
+                return (self._recipient(worker.thread_id, worker.name) is worker
+                        and (target.name not in WRITES | {"bash", "complete_my_task"}
+                             or not worker.require_plan or worker.approved_version == ctx.version))
+
+        async def invoke(intent: str | None = None, **args: Any) -> str:
+            broker = self.permissions
+            ctx = broker.context(worker.thread_id, worker)
+            call = broker.inspect(ctx, uuid4().hex, target.name, args, intent)
+            if not ready(ctx):
+                call = replace(call, action="deny", reason="Permission denied: worker stopped or current plan approval is required")
+            row = broker.prepare(call)
+            if call.action == "deny":
+                broker.reject(call)
+                return call.reason
+            scope = "auto"
+            review_note = ""
+            effective_action = call.action
+            if effective_action == "review":
+                review_res = await broker.review(call, args, intent, active_request=worker.prompt)
+                if review_res.verdict == "allow":
+                    scope = "review"
+                elif review_res.verdict == "deny":
+                    broker.reject(call)
+                    return f"Permission denied by Auto Review: {review_res.reason}"
+                else:
+                    effective_action = "confirm"
+                    review_note = review_res.reason
+            if effective_action in {"escalate", "confirm"}:
+                with self._lock:
+                    worker.waiting += 1
+                    worker.status = "waiting_permission"
+                try:
+                    scope = await broker.wait(call, args, intent, row["created"], review_note=review_note)
+                finally:
+                    with self._lock:
+                        worker.waiting -= 1
+                        if not worker.waiting and worker.status == "waiting_permission":
+                            worker.status = "working"
+                if scope in {"denied", "expired"}:
+                    return f"Permission denied: {scope}"
+            current = broker.context(worker.thread_id, worker)
+            checked = broker.inspect(current, call.id, target.name, args, intent)
+            ticket = dict(scope=scope, grant_id=call.grant_id, fingerprint=call.fingerprint)
+            if not ready(current) or not broker.reserve(checked, ticket):
+                broker.reject(call)
+                return "Permission denied: assignment, policy or approval changed"
+            with execution_scope(current.cwd, checked.target):
+                success = False
+                try:
+                    result = await target.ainvoke(args)
+                    success = not str(result).startswith("Error:")
+                    return result
+                except Exception as exc:
+                    return f"Error: {type(exc).__name__}: {exc}"
+                finally:
+                    broker.finish(checked, success)
+
+        return StructuredTool.from_function(coroutine=invoke, name=target.name,
+                                             description=target.description, args_schema=schema)
+
     def _build_teammate_tools(self, worker: _Teammate) -> list[BaseTool]:
         name = worker.name
         fs_tools = build_filesystem_tools(
             resolve_cwd=lambda: self.task_engine.cwd_for_owner(name),
             background_engine=self.background_engine,
             include_write_tools=True,
+            thread_id_getter=lambda: worker.thread_id,
             include_todo_and_compact=False,
         )
 
@@ -186,7 +262,8 @@ class TeamEngine:
                 worker.approved_version = None
             return f"Submitted plan ({req.request_id}); wait for lead approval."
 
-        return [*fs_tools, send_message, claim_next_task, complete_my_task, submit_plan]
+        tools = [*fs_tools, send_message, claim_next_task, complete_my_task, submit_plan]
+        return [self._guard(worker, target) for target in tools]
 
     def spawn_teammate(self, name: str, prompt: str, *, require_plan: bool = False) -> str:
         if not is_valid_agent_name(name) or name in RESERVED_LEAD_NAMES:
@@ -198,7 +275,7 @@ class TeamEngine:
                 return "Error: Team engine is shutting down"
             if self._live_worker(name):
                 return f"Teammate name '{name}' is already in use"
-            worker = _Teammate(name, thread_id, f"team_{uuid4().hex}", require_plan)
+            worker = _Teammate(name, thread_id, f"team_{uuid4().hex}", require_plan, prompt=prompt)
             self._workers[(thread_id, name)] = worker
             task = loop.create_task(self._teammate_loop(worker, prompt), name=f"teammate-{name}")
             self._tasks.add(task)
@@ -207,6 +284,7 @@ class TeamEngine:
         return f"Spawned teammate '{name}'"
 
     def _finish_worker(self, worker: _Teammate) -> None:
+        self.permissions.invalidate(lambda c: c.instance == worker.instance)
         self.task_engine.release_assignment(worker.name)
         with self._lock:
             worker.status = "stopped"
@@ -223,6 +301,7 @@ class TeamEngine:
                     tools=self._build_teammate_tools(worker),
                     system_prompt=(
                         f"You are teammate '{name}' collaborating with 'lead'. "
+                        "If a plan is required, submit it and wait before writing, using shell or completing. "
                         "Use your workspace or worktree for assigned tasks and send findings to lead."
                     ),
                 )
@@ -337,6 +416,7 @@ class TeamEngine:
                 msg_type="shutdown_request", metadata={"request_id": req.request_id},
             )
             worker.status = "stopping"
+            self.permissions.invalidate(lambda c: c.instance == worker.instance)
         return f"Queued shutdown request ({req.request_id}) for '{teammate}'"
 
     def build_lead_tools(self) -> list[BaseTool]:

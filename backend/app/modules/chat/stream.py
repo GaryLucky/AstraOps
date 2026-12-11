@@ -14,6 +14,7 @@ from backend.app.agent.engines.bus import DomainEvent
 
 from ...core.errors import APIError
 from .activity import project_activity
+from .commands import goal_event
 from .schemas import TurnResult
 from .service import ChatService
 
@@ -39,16 +40,39 @@ async def stream_turn(
             await emit({"type": "delta", "text": event.payload["delta"]})
         elif event.source == "main_graph" and event.topic == "todo.updated":
             await emit({"type": "plan", "items": event.payload["items"]})
+        elif event.topic == "goal.progress" and event.source in {"host", "main_graph"}:
+            await emit({"type": "goal", "event": goal_event(event.payload).model_dump()})
         elif activity := project_activity(event.topic, event.source, event.payload):
             await emit({"type": "activity", "event": activity.model_dump(exclude_none=True)})
+
+    loop = asyncio.get_running_loop()
+
+    def permission_update(event: DomainEvent) -> None:
+        if event.thread_id != thread_id or event.source != "permissions":
+            return
+        projected = (
+            project_activity(event.topic, event.source, event.payload)
+            if event.topic == "permission.reviewed"
+            else None
+        )
+        def publish():
+            if not client_connected:
+                return
+            if not events.full():
+                events.put_nowait({"type": event.topic, "event": event.payload})
+            if projected is not None and not events.full():
+                events.put_nowait({"type": "activity", "event": projected.model_dump(exclude_none=True)})
+        loop.call_soon_threadsafe(publish)
 
     async def run() -> None:
         try:
             async with service.operation():
                 unsubscribe = service.runtime.bus.events.subscribe("*", forward)
+                unwatch = service.runtime.bus.events.subscribe("permission.*", permission_update)
                 try:
                     result = await action()
                 finally:
+                    unwatch()
                     unsubscribe()
         except APIError as error:
             await emit({"type": "error", "status": error.status, "code": error.code, "message": error.message})

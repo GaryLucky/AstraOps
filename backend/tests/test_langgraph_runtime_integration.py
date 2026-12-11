@@ -50,6 +50,9 @@ async def test_subagent_calls_reuse_the_runtime_model_on_its_event_loop(tmp_path
     runtime = AstraRuntime(AstraConfig(workspace=tmp_path), worker_model=worker)
     try:
         outcome = await runtime.submit("Run two isolated checks")
+        for _ in range(2):
+            assert outcome.pending_interrupts[0]["value"]["tool"] == "subagent"
+            outcome = await runtime.resume_interrupt(True)
         assert outcome.reply_text == "Both checks complete"
         state = await runtime.get_state_values()
         child_results = [m.content for m in state["messages"] if isinstance(m, ToolMessage) and m.name == "subagent"]
@@ -157,6 +160,7 @@ async def test_goal_loop_verify_continue_and_sqlite_restart_recovery(tmp_path: P
         shell_approval="never",
     )
     try:
+        # In default `auto` permission mode, ordinary workspace writes execute autonomously!
         outcome = await runtime.submit("/goal Create answer.txt containing 42 and verify its content")
         assert outcome.status == "achieved"
         assert (tmp_path / "answer.txt").read_text(encoding="utf-8") == "42"
@@ -396,6 +400,8 @@ for line in sys.stdin:
     runtime = AstraRuntime(cfg, worker_model=worker, evaluator_model=ScriptedChatModel(), shell_approval="never")
     try:
         out = await runtime.submit("Connect demo MCP and test tools")
+        assert out.pending_interrupts[0]["value"]["tool"] == "connect_mcp"
+        out = await runtime.resume_interrupt(True)
         # Paused on non-whitelisted `mcp__demo__deploy_prod`!
         assert out.status == "interrupted"
         assert out.pending_interrupts[0]["value"]["tool"] == "mcp__demo__deploy_prod"
@@ -483,8 +489,8 @@ async def test_approval_intent_schema_injection_fallback_and_clean_execution(tmp
         assert "intent" in captured_schemas["bash"]["required"]
         assert "intent" in captured_schemas["subagent"]["properties"]
         assert "intent" in captured_schemas["Workflow"]["properties"]
-        assert "intent" not in captured_schemas["read_file"]["properties"]
-        assert "intent" not in captured_schemas["write_file"]["properties"]
+        assert "intent" in captured_schemas["read_file"]["properties"]
+        assert "intent" in captured_schemas["write_file"]["properties"]
 
         # 2. Interrupt surfaces `intent` cleanly and strips `intent` from `args`
         assert out1.status == "interrupted"

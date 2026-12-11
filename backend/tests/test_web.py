@@ -152,7 +152,7 @@ def test_streamed_chunks_match_the_saved_reply(tmp_path):
             {"role": "user", "content": "Show progress"},
             {"role": "assistant", "content": "## 进度\n**完成**"},
         ]
-        invalid = client.post(f"{API}/chat/stream", json={**payload, "prompt": "/new"})
+        invalid = client.post(f"{API}/chat/stream", json={**payload, "prompt": "/unknown"})
         assert json.loads(invalid.content)["code"] == "INVALID_REQUEST"
         again = client.post(f"{API}/chat", json=payload).json()["session"]
         assert [turn["message_index"] for turn in again["activity"]] == [0, 2]
@@ -251,7 +251,7 @@ def test_validation_and_web_request_boundaries(tmp_path):
         assert client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": " "}).status_code == 422
         response = client.get(f"{API}/sessions/detail", params={"thread_id": "missing"})
         assert response.status_code == 404 and response.json()["code"] == "SESSION_NOT_FOUND"
-        assert client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "/new"}).status_code == 422
+        assert client.post(f"{API}/chat", json={"thread_id": thread_id, "prompt": "/unknown"}).status_code == 422
 
 
 def test_busy_runtime_rejects_concurrent_turn(tmp_path):
@@ -304,7 +304,7 @@ def test_deferred_turn_resumes_only_when_an_event_is_ready(tmp_path):
         assert resumed["session"]["status"] == "achieved"
         assert resumed["outcome"]["reply_text"] == "Check complete"
         assert [message["content"] for message in resumed["session"]["messages"] if message["role"] == "user"] == [
-            "Complete the check",
+            "/goal Complete the check",
         ]
         assert any(message.content == "The background check completed." for message in worker.calls[-1])
         assert client.post(f"{API}/chat/poll", json={"thread_id": thread_id}).json()["outcome"] is None
@@ -355,6 +355,14 @@ def test_scheduled_cron_runs_autonomously_in_web_background_without_swallowing(t
             resp = client.get(f"{API}/sessions/detail", params={"thread_id": thread_id})
             if resp.status_code == 200:
                 body = resp.json()
+                if pending := body.get("pending_approval"):
+                    assert pending["tool"] == "write_file"
+                    assert not (tmp_path / "scheduled_done.txt").exists()
+                    approved = client.post(f"{API}/chat/approval", json={
+                        "thread_id": thread_id, "interrupt_id": pending["id"], "approved": True,
+                    })
+                    assert approved.status_code == 200
+                    body = approved.json()["session"]
                 if body["message_count"] >= 6:
                     final_session = body
                     break

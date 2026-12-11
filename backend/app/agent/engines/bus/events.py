@@ -24,7 +24,7 @@ class DomainEvent:
 
 @dataclass(frozen=True)
 class InterceptVerdict:
-    action: Literal["allow", "deny", "confirm"] = "allow"
+    action: Literal["allow", "deny", "review", "confirm", "escalate"] = "allow"
     reason: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -135,14 +135,22 @@ class EventBus:
             bucket.sort(key=lambda item: item[0])
 
     def run_interceptors(self, stage: str, context: dict[str, Any]) -> InterceptVerdict:
-        """Execute interceptors in priority order; short-circuit on 'deny' or 'confirm'."""
+        """Deny takes precedence over every consent or delegated decision."""
         with self._lock:
             chain = list(self._interceptors.get(stage, []))
+        best = InterceptVerdict()
+        rank = {"allow": 0, "review": 1, "escalate": 2, "confirm": 3}
         for _, fn in chain:
             verdict = fn(context)
-            if verdict is not None and verdict.action != "allow":
+            if verdict is None:
+                continue
+            if verdict.action == "deny":
                 return verdict
-        return InterceptVerdict(action="allow")
+            if verdict.action not in rank:
+                return InterceptVerdict("deny", "Invalid policy decision")
+            if rank[verdict.action] > rank[best.action]:
+                best = verdict
+        return best
 
     def recent_events(self, pattern: str = "*") -> list[DomainEvent]:
         with self._lock:

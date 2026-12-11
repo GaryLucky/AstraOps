@@ -9,6 +9,10 @@ import os
 from typing import Any, Literal
 from uuid import uuid4
 
+from backend.app.agent.engines.hooks_policy import PermissionBroker
+from backend.app.agent.engines.hooks_policy.models import digest
+from backend.app.agent.tools.filesystem import execution_scope
+
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -135,10 +139,11 @@ def build_main_agent_graph(
     goal_engine: GoalEngine,
     background_engine: BackgroundEngine,
     task_engine: TaskWorktreeEngine,
+    permissions: PermissionBroker,
     mcp_engine: MCPEngine,
     base_tools_provider: Callable[[], list[BaseTool]],
     has_active_teammates: Callable[[str], bool] | None = None,
-    requires_approval_intent: Callable[[str], bool] | None = None,
+    requires_approval_intent: Callable[..., bool] | None = None,
     on_cron_acknowledged: Callable[[list[str]], None] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     store: BaseStore | None = None,
@@ -161,6 +166,7 @@ def build_main_agent_graph(
 
     async def ingest_events(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         tid = _thread_id(config)
+        permissions.begin(tid, state.get("active_message_id") or "")
         trigger = state.get("turn_trigger", "user")
         exclude = {"cron.fired"} if trigger == "user" else None
         leased = bus.ingress.lease_pending(tid, exclude_kinds=exclude)
@@ -180,6 +186,7 @@ def build_main_agent_graph(
             if ev.kind == "cron.fired":
                 msg_id = str(uuid4())
                 active_message_id = msg_id
+                permissions.begin(tid, msg_id)
                 job_id = str(ev.metadata.get("job_id", ""))
                 if job_id:
                     cron_job_ids.append(job_id)
@@ -316,15 +323,22 @@ def build_main_agent_graph(
         return accumulated if isinstance(accumulated, BaseMessage) else AIMessage(content=str(accumulated))
 
     async def call_model(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        _ = config
+        tid = _thread_id(config)
+        cur_mode = permissions.get_mode(tid)
         msgs = list(state.get("messages", []))
         leased_ids = list(state.get("leased_ingress_ids", []))
         leased_cron_job_ids = list(state.get("leased_cron_job_ids", []))
         tool_map = _collect_all_tools()
         tools_list = list(tool_map.values())
 
+        def _needs_intent(tool_name: str) -> bool:
+            try:
+                return bool(requires_intent_fn(tool_name, cur_mode))
+            except TypeError:
+                return bool(requires_intent_fn(tool_name))
+
         sys_msg = await _build_system_prompt(state, msgs)
-        bound_tools = _prepare_bound_tools(tools_list, requires_intent_fn) if tools_list else []
+        bound_tools = _prepare_bound_tools(tools_list, _needs_intent) if tools_list else []
         model_with_tools = worker_model.bind_tools(bound_tools) if bound_tools else worker_model
         if astra_cfg.max_retries > 1:
             model_with_tools = model_with_tools.with_retry(stop_after_attempt=astra_cfg.max_retries)
@@ -410,6 +424,7 @@ def build_main_agent_graph(
 
         msg_update = ReplaceMessages([*msgs, response]) if compacted_once else [response]
         return {
+            "permission_batch": uuid4().hex,
             "messages": msg_update,
             "leased_ingress_ids": [],
             "leased_cron_job_ids": [],
@@ -432,69 +447,69 @@ def build_main_agent_graph(
             return "permission_gate"
         return "goal_evaluate"
 
-    async def permission_gate(state: AgentState) -> dict[str, Any]:
-        """Pure side-effect-free permission gate; safe across LangGraph interrupt() replays."""
-        msgs = state.get("messages", [])
-        last = msgs[-1]
+    async def permission_gate(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """Freeze interrupt order across LangGraph replays, even when live grants change."""
+        last = state["messages"][-1]
         assert isinstance(last, AIMessage)
-        cwd = task_engine.cwd_for_owner("agent")
-        tool_map = _collect_all_tools()
-
-        approved_ids: list[str] = []
-        denied_map: dict[str, str] = {}
-
-        for tc in last.tool_calls:
-            tc_id = str(tc["id"])
-            t_name = str(tc["name"])
-            t_args = dict(tc.get("args", {}) or {})
-            clean_args, resolved_intent = _strip_injected_intent_and_extract(
-                t_args, tool_map.get(t_name), last
-            )
-
-            verdict = bus.events.run_interceptors(
-                "pre_tool_use",
-                {"name": t_name, "args": clean_args, "cwd": cwd, "intent": resolved_intent},
-            )
-            await bus.events.apublish(
-                "policy.decision",
-                {
-                    "tool": t_name,
-                    "action": verdict.action,
-                    "reason": verdict.reason,
-                    **({"intent": resolved_intent} if resolved_intent else {}),
-                },
-                source="permission_gate",
-            )
-            if verdict.action == "deny":
-                denied_map[tc_id] = verdict.reason or f"Permission denied for {t_name}"
+        ctx = permissions.context(_thread_id(config))
+        tools = _collect_all_tools()
+        tickets, denied = {}, {}
+        ids = [str(item["id"]) for item in last.tool_calls]
+        active_req = state.get("active_request", "")
+        for index, tc in enumerate(last.tool_calls):
+            tc_id, name = ids[index], str(tc["name"])
+            if ids.count(tc_id) > 1:
+                denied[tc_id] = "Permission denied: duplicate tool call ID"
                 continue
-            if verdict.action == "confirm":
-                decision = interrupt(
-                    {
-                        "type": "tool_approval",
-                        "tool_call_id": tc_id,
-                        "tool": t_name,
-                        "intent": resolved_intent,
-                        "args": clean_args,
-                        "reason": verdict.reason,
-                    }
-                )
-                is_approved = (
-                    bool(decision.get("approved"))
-                    if isinstance(decision, dict)
-                    else bool(decision)
-                )
-                if not is_approved:
-                    denied_map[tc_id] = "Permission denied by user"
+            args, intent = _strip_injected_intent_and_extract(dict(tc.get("args") or {}), tools.get(name), last)
+            key = digest([ctx.thread_id, state.get("permission_batch", last.id), index, tc_id])
+            call = permissions.inspect(ctx, key, name, args, intent)
+            row = permissions.prepare(call)
+            await bus.events.apublish("policy.decision", {
+                "tool": name, "action": call.action, "reason": call.reason,
+                **({"intent": intent} if intent else {}),
+            }, source="permission_gate")
+            valid = (row["fingerprint"] == call.fingerprint and row["status"] == "pending"
+                     and call.action != "deny" and row["action"] != "deny")
+            scope = "auto"
+            review_note = ""
+            effective_action = row["action"]
+            if effective_action == "review" and row["fingerprint"] == call.fingerprint and call.action != "deny":
+                review_res = await permissions.review(call, args, intent, active_request=active_req)
+                await bus.events.apublish("policy.reviewed", {
+                    "tool": name, "action": review_res.verdict, "reason": review_res.reason,
+                }, source="permission_gate")
+                if review_res.verdict == "allow":
+                    scope = "review"
+                elif review_res.verdict == "deny":
+                    denied[tc_id] = f"Permission denied by Auto Review: {review_res.reason}"
+                    permissions.reject(call)
                     continue
-            approved_ids.append(tc_id)
+                else:
+                    effective_action = "confirm"
+                    review_note = review_res.reason
 
-        return {
-            "approved_tool_call_ids": approved_ids,
-            "denied_tool_results": denied_map,
-        }
+            if effective_action in {"confirm", "escalate"}:
+                card = permissions.card(call, args, intent, row["created"], review_note=review_note)
+                decision = interrupt({"type": "tool_approval", "tool_call_id": tc_id, **card})
+                valid = (valid and isinstance(decision, dict) and decision.get("approved") is True
+                         and decision.get("request_id") == key and decision.get("fingerprint") == call.fingerprint)
+                scope = decision.get("scope", "once") if valid else "once"
+                valid = valid and (scope == "once" or (scope in {"task", "file"} and call.grantable))
+                permissions.notify(call, "resolved", scope if valid else "denied")
+            elif effective_action == "review":
+                valid = valid and scope == "review"
+            elif call.action != "allow":
+                valid = False
+            if not valid:
+                denied[tc_id] = call.reason if call.action == "deny" else "Permission denied by user or stale approval"
+                permissions.reject(call)
+                continue
+            tickets[tc_id] = dict(id=key, scope=scope, fingerprint=call.fingerprint, grant_id=call.grant_id)
+        return {"approved_tool_call_ids": list(tickets), "denied_tool_results": denied,
+                "permission_tickets": tickets}
 
-    async def execute_tools(state: AgentState) -> dict[str, Any]:
+    async def execute_tools(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         msgs = list(state.get("messages", []))
         last = msgs[-1]
         assert isinstance(last, AIMessage)
@@ -516,39 +531,52 @@ def build_main_agent_graph(
                 output = denied[tc_id]
             elif tc_id not in approved:
                 output = f"Permission denied: tool call {tc_id} was not approved"
-            elif t_name == "compact":
-                compact_req = True
-                output = "[Compaction requested. This completed turn will be summarized.]"
             else:
                 target_tool = tool_map.get(t_name)
                 if target_tool is None:
                     output = f"Error: Unknown tool '{t_name}'"
                 else:
-                    clean_args, _ = _strip_injected_intent_and_extract(t_args, target_tool, last)
+                    clean_args, intent = _strip_injected_intent_and_extract(t_args, target_tool, last)
+                    ticket = state.get("permission_tickets", {}).get(tc_id, {})
+                    ctx = permissions.context(_thread_id(config))
+                    call = permissions.inspect(ctx, ticket.get("id", ""), t_name, clean_args, intent)
+                    if not permissions.reserve(call, ticket):
+                        permissions.reject(call)
+                        tool_messages.append(ToolMessage(content="Permission denied: stale or already used approval",
+                                                         tool_call_id=tc_id, name=t_name))
+                        continue
+                    if t_name == "compact":
+                        compact_req = True
                     await bus.events.apublish(
                         "tool.start",
-                        {"tool": t_name, "args": clean_args},
+                        {"tool": t_name, **({"args": clean_args} if call.kind == "ordinary" else {})},
                         source="main_graph",
                     )
                     t_start = asyncio.get_running_loop().time()
-                    status = "returned"
+                    status = "error"
                     todo_items = None
-                    try:
-                        tool_input = {**tc, "args": clean_args, "type": "tool_call"} if t_name == "todo_write" else clean_args
-                        if getattr(target_tool, "coroutine", None) is not None:
-                            res = await target_tool.ainvoke(tool_input)
-                        else:
-                            res = await asyncio.to_thread(target_tool.invoke, tool_input)
-                        if t_name == "todo_write" and isinstance(res, ToolMessage):
-                            output = extract_message_text(res)
-                            todo_items = res.artifact
-                            if res.status == "error":
-                                status = "error"
-                        else:
-                            output = res if isinstance(res, str) else str(res)
-                    except Exception as exc:
-                        status = "error"
-                        output = f"Error: {type(exc).__name__}: {exc}"
+                    with execution_scope(ctx.cwd, call.target):
+                        try:
+                            tool_input = {**tc, "args": clean_args, "type": "tool_call"} if t_name == "todo_write" else clean_args
+                            if getattr(target_tool, "coroutine", None) is not None:
+                                res = await target_tool.ainvoke(tool_input)
+                            else:
+                                res = await asyncio.to_thread(target_tool.invoke, tool_input)
+                            status = "returned"
+                            if t_name == "todo_write" and isinstance(res, ToolMessage):
+                                output = extract_message_text(res)
+                                todo_items = res.artifact
+                                if res.status == "error":
+                                    status = "error"
+                            else:
+                                output = res if isinstance(res, str) else str(res)
+                                if output.startswith("Error:"):
+                                    status = "error"
+                        except Exception as exc:
+                            status = "error"
+                            output = f"Error: {type(exc).__name__}: {exc}"
+                        finally:
+                            permissions.finish(call, status == "returned")
                     t_ms = int((asyncio.get_running_loop().time() - t_start) * 1000)
 
                     if isinstance(todo_items, list) and status == "returned":
@@ -567,7 +595,7 @@ def build_main_agent_graph(
 
                     await bus.events.apublish(
                         "tool.executed",
-                        {"tool": t_name, "duration_ms": t_ms, "status": status, "preview": output[:200]},
+                        {"tool": t_name, "duration_ms": t_ms, "status": status},
                         source="main_graph",
                     )
 
@@ -634,7 +662,10 @@ def build_main_agent_graph(
             goal_events=list(state.get("goal_events", [])),
             consecutive_blocks=int(state.get("goal_consecutive_blocks", 0)),
             background_running=bg_busy,
+            tokens=int(state.get("token_usage", 0)),
         )
+        if state.get("goal_active") and decision.action != "defer":
+            await bus.events.apublish("goal.progress", next_events[-1], source="main_graph", ephemeral=True)
 
         updates: dict[str, Any] = {
             "goal_active": next_goal,

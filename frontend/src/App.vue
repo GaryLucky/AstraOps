@@ -1,19 +1,50 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import PermissionModePicker, { PERMISSION_MODE_OPTIONS } from './PermissionModePicker.vue'
+import PermissionPanel from './PermissionPanel.vue'
 import ChatMessage from './ChatMessage.vue'
+import CommandResult from './CommandResult.vue'
+import GoalCard from './GoalCard.vue'
 import TurnActivity from './TurnActivity.vue'
 import TurnExecution from './TurnExecution.vue'
 import { useStudio } from './useStudio'
 
 const {
-  connection, health, busy, current, sessions, prompt, messages, notice, ready, approval, canCompose, sessionStatus,
+  connection, health, busy, current, sessions, prompt, notice, ready, approval, canCompose, sessionStatus,
   lastUserIndex, activeActivityIndex, activityPanels, planPanels, historyActivity,
-  refresh, selectSession, createSession, send, decide,
+  commands, timeline, goalPanels, showTrace, commandError, waiting, canSend,
+  permissionMode, modeChanging, setPermissionMode,
+  refresh, selectSession, createSession, send, decide, permissionRevision,
 } = useStudio()
 
+const currentModeMeta = computed(
+  () => PERMISSION_MODE_OPTIONS.find((item) => item.value === permissionMode.value) ?? PERMISSION_MODE_OPTIONS[1],
+)
+
+const permissions = ref<InstanceType<typeof PermissionPanel>>()
+const counts = ref({ pending: 0, grants: 0 })
 const sidebarOpen = ref(false)
 const conversation = ref<HTMLElement>()
 const editor = ref<HTMLTextAreaElement>()
+const scrollbarWidth = ref(0)
+let resizeObserver: ResizeObserver | undefined
+
+function updateScrollbarWidth() {
+  const panel = conversation.value
+  scrollbarWidth.value = panel ? Math.max(0, panel.offsetWidth - panel.clientWidth) : 0
+}
+
+onMounted(() => {
+  updateScrollbarWidth()
+  if (typeof ResizeObserver !== 'undefined' && conversation.value) {
+    resizeObserver = new ResizeObserver(updateScrollbarWidth)
+    resizeObserver.observe(conversation.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+})
 const connectionLabels = {
   connecting: '正在连接', ready: '本机已连接', setup: '等待配置', offline: '连接失败',
 }
@@ -22,14 +53,22 @@ const examples = [
   { title: '检查测试入口', hint: '整理可执行的验证步骤 →', prompt: '帮我梳理这个项目的测试入口，并列出验证步骤。' },
 ]
 
-watch([messages, () => current.value?.thread_id, approval, activityPanels, planPanels], async ([rows, threadId], [previousRows, previousThread]) => {
+watch([timeline, () => current.value?.thread_id, approval, activityPanels, planPanels, goalPanels], async ([rows, threadId], [previousRows, previousThread]) => {
   const panel = conversation.value
   if (!panel || !rows.length) return
   const nearBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 80
   const last = rows.at(-1)
-  if (threadId !== previousThread || nearBottom || (last?.role === 'user' && last !== previousRows.at(-1))) {
+  const previous = previousRows.at(-1)
+  const submitted = last?.kind === 'message' && last.message.role === 'user' &&
+    (previous?.kind !== 'message' || previous.message !== last.message)
+  const received = last?.kind === 'command' && (previous?.kind !== 'command' || previous.id !== last.id)
+  if (threadId !== previousThread || nearBottom || submitted || received) {
     await nextTick()
+    updateScrollbarWidth()
     panel.scrollTop = panel.scrollHeight
+  } else {
+    await nextTick()
+    updateScrollbarWidth()
   }
 })
 
@@ -46,14 +85,73 @@ async function openSession(threadId: string) {
 }
 
 function useExample(text: string) {
+  commandError.value = ''
   prompt.value = text
+  menuHidden.value = true
   editor.value?.focus()
 }
 
+async function submitPrompt() {
+  await send()
+  await nextTick()
+  editor.value?.focus()
+}
+
+const menuHidden = ref(false)
+const selected = ref(0)
+const menu = ref<HTMLElement>()
+const options = computed(() => {
+  const input = prompt.value.trimStart().toLowerCase()
+  if (menuHidden.value || commandError.value || !/^\/[^\s]*$/.test(input)) return []
+  const prefix = input.slice(1)
+  return commands.value.flatMap(spec => {
+    const name = [spec.name, ...spec.aliases].find(candidate => candidate.startsWith(prefix))
+    return name ? [{ ...spec, name }] : []
+  })
+})
+const hint = computed(() => {
+  const input = prompt.value.trimStart().toLowerCase()
+  const name = input.split(/\s/)[0].slice(1)
+  return input.startsWith('/') && /\s/.test(input)
+    ? commands.value.find(spec => spec.name === name || spec.aliases.includes(name)) : undefined
+})
+
+function onInput() {
+  commandError.value = ''
+  menuHidden.value = false
+  selected.value = 0
+}
+
+function complete(index: number) {
+  const option = options.value[index]
+  if (option) useExample('/' + option.name + (option.usage ? ' ' : ''))
+}
+
 function onPromptKey(event: KeyboardEvent) {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  if (event.isComposing || event.shiftKey) return
+  const count = options.value.length
+  if (count) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      menuHidden.value = true
+      return
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      selected.value = (selected.value + (event.key === 'ArrowDown' ? 1 : -1) + count) % count
+      menu.value?.children[selected.value]?.scrollIntoView({ block: 'nearest' })
+      return
+    }
+    if (event.key === 'Tab' || (event.key === 'Enter' &&
+      prompt.value.trim().toLowerCase() !== '/' + options.value[selected.value]?.name)) {
+      event.preventDefault()
+      complete(selected.value)
+      return
+    }
+  }
+  if (event.key === 'Enter') {
     event.preventDefault()
-    void send()
+    void submitPrompt()
   }
 }
 </script>
@@ -86,7 +184,7 @@ function onPromptKey(event: KeyboardEvent) {
       </nav>
       <a class="offline" href="/legacy/index.html">↗ 本地文件控制台</a>
     </aside>
-    <main class="workbench">
+    <main class="workbench" :style="{ '--scrollbar-w': scrollbarWidth + 'px' }">
       <header class="topbar">
         <button
           class="icon-button sidebar-toggle"
@@ -107,7 +205,7 @@ function onPromptKey(event: KeyboardEvent) {
         {{ notice.message }}
       </div>
       <section ref="conversation" class="conversation" aria-label="对话">
-        <div v-if="!messages.length && !approval && !historyActivity.length && !activityPanels.size" class="empty">
+        <div v-if="!timeline.length && !approval && !historyActivity.length && !activityPanels.size" class="empty">
           <span class="empty-mark" aria-hidden="true">✦</span>
           <h1>今天要处理什么？</h1>
           <p>在当前工作区提问、排查问题或设置一个可验证的目标。</p>
@@ -119,24 +217,31 @@ function onPromptKey(event: KeyboardEvent) {
         </div>
         <div v-else class="messages">
           <TurnActivity
-            v-if="historyActivity.length"
+            v-if="showTrace && historyActivity.length"
             :key="current?.thread_id + ':history'"
             title="历史调用过程"
             :events="historyActivity"
           />
-          <template v-for="(message, index) in messages" :key="(current?.thread_id ?? '') + ':' + index">
-            <ChatMessage :message="message" />
-            <TurnExecution
-              v-if="activityPanels.has(index) || planPanels.get(index)?.length"
-              :events="activityPanels.get(index)"
-              :plan="planPanels.get(index)"
-              :latest="index === lastUserIndex"
-              :running="activeActivityIndex === index"
-              :waiting="index === lastUserIndex && (approval || current?.status === 'defer') ? sessionStatus : undefined"
-            />
+          <template v-for="row in timeline" :key="(current?.thread_id ?? '') + ':' + (row.kind === 'message' ? row.index : 'c' + row.id)">
+            <CommandResult v-if="row.kind === 'command'" :card="row.card" :commands="commands" :busy="busy"
+              @fill="useExample" @run="send" @open="openSession" />
+            <template v-else>
+              <ChatMessage :message="row.message" />
+              <GoalCard v-if="goalPanels.has(row.index)" :events="goalPanels.get(row.index)!"
+                :status="busy ? 'running' : current?.status" :actionable="!busy && !waiting && !!current?.goal"
+                @command="send" />
+              <TurnExecution
+                v-if="(showTrace && activityPanels.has(row.index)) || planPanels.get(row.index)?.length"
+                :events="showTrace ? activityPanels.get(row.index) : undefined"
+                :plan="planPanels.get(row.index)"
+                :latest="row.index === lastUserIndex"
+                :running="showTrace && activeActivityIndex === row.index"
+                :waiting="row.index === lastUserIndex && waiting ? sessionStatus : undefined"
+              />
+            </template>
           </template>
           <TurnExecution
-            v-if="activityPanels.has(-1)"
+            v-if="showTrace && activityPanels.has(-1)"
             :events="activityPanels.get(-1)"
             :plan="planPanels.get(-1)"
             latest
@@ -145,22 +250,26 @@ function onPromptKey(event: KeyboardEvent) {
         </div>
       </section>
       <div class="input-area">
-        <section v-if="approval" class="approval" aria-labelledby="approval-title">
-          <div class="approval-head">
-            <h2 id="approval-title">审批 {{ approval.tool }}</h2>
-            <span class="approval-reason">{{ approval.reason }}</span>
+        <div class="input-column">
+        <PermissionPanel v-if="current" :key="current.thread_id" ref="permissions"
+          :thread="current.thread_id" :main="approval" :busy="busy" :revision="permissionRevision"
+          :active="!!current.team_sync || current.status === 'defer' || !!current.scheduled_jobs"
+          @main-decision="decide" @counts="(pending, grants) => counts = { pending, grants }" />
+        <p v-if="commandError" class="command-error" role="alert">{{ commandError }}</p>
+        <p v-else-if="hint" class="command-hint">/{{ hint.name }} {{ hint.usage }} · {{ hint.description }}</p>
+        <div class="composer-wrap">
+          <div v-if="options.length" class="command-menu">
+            <header>可用命令 <span>↑ ↓ 选择 · Tab 补全 · Esc 收起</span></header>
+            <div id="commands" ref="menu" role="listbox" aria-label="命令建议" class="command-list">
+              <button v-for="(option, index) in options" :id="'command-' + index" :key="option.name"
+                type="button" tabindex="-1" role="option" :aria-selected="index === selected"
+                @mousedown.prevent @click="complete(index)">
+                <span><code>/{{ option.name }}</code> {{ option.usage }}</span>
+                <span>{{ option.description }}</span>
+              </button>
+            </div>
           </div>
-          <div v-if="approval.intent" class="approval-intent">
-            <span class="approval-intent-label">模型意图</span>
-            <p>{{ approval.intent }}</p>
-          </div>
-          <pre>{{ JSON.stringify(approval.args, null, 2) }}</pre>
-          <div class="actions">
-            <button type="button" :disabled="busy" @click="decide(false)">拒绝</button>
-            <button type="button" class="accent" :disabled="busy" @click="decide(true)">批准</button>
-          </div>
-        </section>
-        <form class="composer" @submit.prevent="send">
+        <form class="composer" @submit.prevent="submitPrompt">
           <label class="sr-only" for="prompt">消息</label>
           <textarea
             id="prompt"
@@ -168,25 +277,39 @@ function onPromptKey(event: KeyboardEvent) {
             v-model="prompt"
             rows="3"
             maxlength="16000"
-            placeholder="输入请求，或用 /goal 设置目标…"
+            :placeholder="waiting ? '等待处理，仍可用 /status 查询状态…' : '输入请求，或按 / 查看命令…'"
+            :aria-controls="options.length ? 'commands' : undefined"
+            :aria-activedescendant="options.length ? 'command-' + selected : undefined"
+            @input="onInput"
+            @blur="menuHidden = true"
             :disabled="!canCompose"
             @keydown="onPromptKey"
           ></textarea>
           <div class="composer-footer">
-            <span>{{ health?.model_id || '—' }}</span>
-            <button class="accent" type="submit" :disabled="!canCompose || !prompt.trim()">发送 <span aria-hidden="true">↑</span></button>
+            <div class="composer-meta">
+              <PermissionModePicker :mode="permissionMode" :disabled="!ready || modeChanging" @change="setPermissionMode" />
+              <span class="composer-model">{{ health?.model_id || '—' }}</span>
+            </div>
+            <button class="accent" type="submit" :disabled="!canSend">发送 <span aria-hidden="true">↑</span></button>
           </div>
         </form>
+        </div>
         <div class="shortcuts"><span>Enter 发送 · Shift + Enter 换行</span><span>{{ busy ? '正在处理…' : sessionStatus }}</span></div>
+        </div>
       </div>
     </main>
     <aside class="inspector" aria-label="会话详情">
       <h2>会话详情</h2>
       <dl>
         <div><dt>当前会话</dt><dd>{{ current?.title || '—' }}</dd></div>
+        <div v-if="current"><dt>会话 ID</dt><dd>{{ current.thread_id }}</dd></div>
         <div><dt>状态</dt><dd>{{ sessionStatus || '—' }}</dd></div>
         <div><dt>消息</dt><dd>{{ current?.message_count ?? '—' }}</dd></div>
         <div><dt>Tokens</dt><dd>{{ current?.tokens.toLocaleString() ?? '—' }}</dd></div>
+        <div><dt>权限模式</dt><dd>{{ currentModeMeta.title }}</dd></div>
+        <div v-if="current"><dt>权限管理</dt><dd class="command-actions">
+          <button type="button" @click="permissions?.toggle()">待审批 {{ counts.pending }} · 授权 {{ counts.grants }}</button>
+        </dd></div>
         <div><dt>定时任务</dt><dd>{{ current ? (current.scheduled_jobs ?? 0) : '—' }}</dd></div>
         <div><dt>活动目标</dt><dd>{{ current?.goal || '—' }}</dd></div>
       </dl>

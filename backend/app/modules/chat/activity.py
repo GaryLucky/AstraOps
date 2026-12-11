@@ -30,6 +30,18 @@ def project_activity(topic: str, source: str, payload: dict[str, Any]) -> Activi
         kind = "approval_allow" if payload.get("action") == "allow" else "approval_reject"
     elif kind == "tool_result" and payload.get("status") == "error":
         kind = "tool_error"
+    if source == "permissions" and topic == "permission.reviewed":
+        outcome = payload.get("outcome")
+        kind = (
+            "review_allow"
+            if outcome == "allow"
+            else ("review_reject" if outcome == "deny" else "review_escalate")
+        )
+    elif source == "permissions" and payload.get("role") == "teammate":
+        if topic == "permission.requested":
+            kind = "approval_wait"
+        elif topic in {"permission.resolved", "permission.expired"} and payload.get("request_id"):
+            kind = "approval_allow" if payload.get("outcome") in {"once", "task", "file"} else "approval_reject"
     if kind is None:
         return None
 
@@ -38,6 +50,7 @@ def project_activity(topic: str, source: str, payload: dict[str, Any]) -> Activi
     tokens = payload.get("tokens")
     return ActivityEvent(
         kind=kind,
+        actor=payload.get("actor") if source == "permissions" else None,
         tool=tool[:100] if isinstance(tool, str) else None,
         duration_ms=duration if type(duration) is int and duration >= 0 else None,
         tokens=tokens if kind == "model_result" and type(tokens) is int and tokens >= 0 else None,

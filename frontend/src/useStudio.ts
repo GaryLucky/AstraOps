@@ -1,11 +1,16 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, ApiError } from './api'
-import type { ActivityEvent, Health, Message, Session, SessionSummary, StreamRequest, TodoItem, TurnResult } from './api'
+import type { ApprovalScope, ActivityEvent, CommandSpec, GoalEvent, Health, Message, PermissionMode, Session, SessionSummary, StreamRequest, TodoItem, TurnResult } from './api'
 
 const POLL_INTERVAL_MS = 2400
 const BACKGROUND_SYNC_MS = 3000
 const BUSY_RETRY_MS = 1000
-const statuses: Readonly<Record<string, string>> = {
+
+function loadStoredMode(): PermissionMode {
+  const saved = localStorage.getItem('astraops.permission_mode')
+  return saved === 'read_only' || saved === 'auto' || saved === 'auto_review' ? saved : 'auto'
+}
+export const statuses: Readonly<Record<string, string>> = {
   idle: '就绪', allow: '已回复', achieved: '目标达成', failed: '目标未达成',
   defer: '等待后台结果', limit: '达到回合上限', error: '处理失败',
   interrupted: '等待审批', running: '处理中', command: '命令完成',
@@ -15,6 +20,14 @@ export function useStudio() {
   const connection = ref<'connecting' | 'ready' | 'setup' | 'offline'>('connecting')
   const health = ref<Health>()
   const busy = ref(false)
+  const modeChanging = ref(false)
+  const preferredMode = ref<PermissionMode>(loadStoredMode())
+  const permissionRevision = ref(0)
+  const commands = ref<CommandSpec[]>([])
+  const showTrace = ref(localStorage.getItem('astraops.trace') !== 'off')
+  const streamText = ref(localStorage.getItem('astraops.stream') !== 'off')
+  const liveGoal = ref<GoalEvent[]>([])
+  const commandError = ref('')
   const current = ref<Session>()
   const sessions = ref<SessionSummary[]>([])
   const prompt = ref('')
@@ -28,9 +41,28 @@ export function useStudio() {
     ...(outgoing.value ? [outgoing.value] : []),
     ...drafts.value.filter(({ content }) => content !== ''),
   ])
+  // Command snapshots sit between messages. Keep the backend indexes for plans and trace events.
+  const timeline = computed(() => {
+    const rows = messages.value.map((message, index) => ({ kind: 'message' as const, message, index }))
+    const records = (current.value?.commands ?? []).map(record => ({ kind: 'command' as const, ...record }))
+    return [...rows, ...records].sort((a, b) =>
+      (a.kind === 'command' ? a.position : a.index + 0.5) - (b.kind === 'command' ? b.position : b.index + 0.5))
+  })
   const lastUserIndex = computed(() => messages.value.map(({ role }) => role).lastIndexOf('user'))
+  const goalPanels = computed(() => {
+    const panels = new Map<number, GoalEvent[]>()
+    for (const panel of current.value?.goals ?? []) {
+      if (panel.message_index !== null) panels.set(panel.message_index, panel.events)
+    }
+    if (liveGoal.value.length) {
+      const start = liveGoal.value[0].iterations === 0 && liveGoal.value[0].state === 'active'
+      const index = start ? lastUserIndex.value : current.value?.goals.at(-1)?.message_index ?? lastUserIndex.value
+      panels.set(index, [...(panels.get(index) ?? []), ...liveGoal.value])
+    }
+    return panels
+  })
   const activeActivityIndex = computed(() =>
-    outgoing.value || activityPending.value || liveActivity.value.length || livePlan.value !== undefined
+    (outgoing.value && !outgoing.value.content.startsWith('/')) || activityPending.value || liveActivity.value.length || livePlan.value !== undefined
       ? lastUserIndex.value : null,
   )
   const activityPanels = computed(() => {
@@ -55,10 +87,24 @@ export function useStudio() {
     return plans
   })
   const notice = ref<{ message: string; error: boolean }>()
+  const decidingApprovalId = ref<string>()
   const ready = computed(() => connection.value === 'ready')
-  const approval = computed(() => current.value?.pending_approval)
-  const canCompose = computed(() => ready.value && !busy.value && !approval.value && current.value?.status !== 'defer')
-  const sessionStatus = computed(() => current.value ? statuses[current.value.status] ?? current.value.status : '')
+  const permissionMode = computed<PermissionMode>(() => current.value?.permission_mode ?? preferredMode.value)
+  const approval = computed(() => {
+    const pending = current.value?.pending_approval
+    return pending && pending.id !== decidingApprovalId.value ? pending : null
+  })
+  const canCompose = computed(() => ready.value && !busy.value)
+  const waiting = computed(() => !!approval.value || current.value?.status === 'defer')
+  const canSend = computed(() => canCompose.value && !!prompt.value.trim() &&
+    (!waiting.value || prompt.value.trimStart().startsWith('/')))
+  const sessionStatus = computed(() => {
+    if (!current.value) return ''
+    if (decidingApprovalId.value && current.value.pending_approval?.id === decidingApprovalId.value) {
+      return statuses.running
+    }
+    return statuses[current.value.status] ?? current.value.status
+  })
   let pollTimer: number | undefined
   let streamController: AbortController | undefined
   let syncing = false
@@ -66,6 +112,10 @@ export function useStudio() {
 
   function updateSession(session: Session, promote = false) {
     current.value = session
+    if (session.permission_mode) {
+      preferredMode.value = session.permission_mode
+    }
+    sessionStorage.setItem('astraops.thread', session.thread_id)
     const index = sessions.value.findIndex((row) => row.thread_id === session.thread_id)
     if (promote || index < 0) {
       sessions.value = [session, ...sessions.value.filter((row) => row.thread_id !== session.thread_id)]
@@ -76,8 +126,15 @@ export function useStudio() {
 
   function applyTurn({ session, outcome }: TurnResult, promote: boolean) {
     updateSession(session, promote)
-    if (outcome && (outcome.status === 'command' || outcome.status === 'error')) {
-      notice.value = { message: outcome.reply_text, error: outcome.status === 'error' }
+    if (outcome?.status === 'command') {
+      const card = session.commands.at(-1)?.card
+      if (card && card.enabled !== null) {
+        if (card.name === 'trace') showTrace.value = card.enabled
+        if (card.name === 'stream') streamText.value = card.enabled
+        localStorage.setItem('astraops.' + card.name, card.enabled ? 'on' : 'off')
+      }
+    } else if (outcome?.status === 'error') {
+      notice.value = { message: outcome.reply_text, error: true }
     }
   }
 
@@ -87,6 +144,19 @@ export function useStudio() {
     activityPending.value = showActivity
     try {
       const result = await request((event) => {
+        if (event.type.startsWith('permission.')) {
+          if (event.type === 'permission.mode_changed' && current.value && typeof event.event.mode === 'string') {
+            const nextMode = event.event.mode as PermissionMode
+            current.value = { ...current.value, permission_mode: nextMode }
+            preferredMode.value = nextMode
+          }
+          permissionRevision.value++
+          return
+        }
+        if (event.type === 'goal') {
+          liveGoal.value.push(event.event)
+          return
+        }
         if (event.type === 'activity') {
           liveActivity.value.push(event.event)
           return
@@ -95,11 +165,12 @@ export function useStudio() {
           livePlan.value = event.items
           return
         }
+        if (!streamText.value) return
         const last = drafts.value.at(-1)
         if (event.type === 'start') {
           if (last?.turn === event.turn) last.content = ''
           else drafts.value.push({ role: 'assistant', content: '', turn: event.turn })
-        } else if (last) {
+        } else if (last && event.type === 'delta') {
           last.content += event.text
         }
       }, controller.signal)
@@ -108,6 +179,7 @@ export function useStudio() {
       drafts.value = []
       outgoing.value = undefined
       liveActivity.value = []
+      liveGoal.value = []
       livePlan.value = undefined
       activityPending.value = false
       streamController = undefined
@@ -123,6 +195,9 @@ export function useStudio() {
       const latest = await api.detail(threadId)
       if (!disposed && !busy.value && current.value === previous) {
         if (
+          latest.commands.at(-1)?.id !== previous.commands.at(-1)?.id ||
+          latest.goal !== previous.goal ||
+          latest.permission_mode !== previous.permission_mode ||
           latest.message_count !== previous.message_count ||
           latest.status !== previous.status ||
           latest.pending_approval?.id !== previous.pending_approval?.id ||
@@ -169,7 +244,10 @@ export function useStudio() {
     if (busy.value || disposed) return false
     busy.value = true
     window.clearTimeout(pollTimer)
-    if (!polling) notice.value = undefined
+    if (!polling) {
+      notice.value = undefined
+      commandError.value = ''
+    }
     try {
       await action()
       return true
@@ -211,8 +289,20 @@ export function useStudio() {
         return
       }
       connection.value = 'ready'
-      sessions.value = (await api.sessions()).sessions
-      const selected = sessions.value.find((row) => row.thread_id === current.value?.thread_id) ?? sessions.value[0]
+      const [catalog, list] = await Promise.all([api.commands(), api.sessions()])
+      commands.value = catalog
+      sessions.value = list.sessions
+      const selectedId = current.value?.thread_id ?? sessionStorage.getItem('astraops.thread')
+      if (selectedId && !sessions.value.some(row => row.thread_id === selectedId)) {
+        try {
+          updateSession(await api.detail(selectedId))
+          return
+        } catch (error) {
+          if (!(error instanceof ApiError && error.code === 'SESSION_NOT_FOUND')) throw error
+          sessionStorage.removeItem('astraops.thread')
+        }
+      }
+      const selected = sessions.value.find((row) => row.thread_id === selectedId) ?? sessions.value[0]
       if (selected) {
         updateSession(await api.detail(selected.thread_id))
       } else {
@@ -225,30 +315,72 @@ export function useStudio() {
     return perform(async () => updateSession(await api.detail(threadId)))
   }
 
-  function createSession() {
-    return perform(async () => updateSession(await api.create(), true))
+  async function createAndSyncMode(): Promise<Session> {
+    const wanted = preferredMode.value
+    const created = await api.create()
+    if (wanted && created.permission_mode && created.permission_mode !== wanted) {
+      const updated = await api.setPermissionMode(created.thread_id, wanted)
+      return { ...created, permission_mode: updated.mode }
+    }
+    return created
   }
 
-  async function send() {
-    const text = prompt.value.trim()
-    if (!canCompose.value || !text) return
+  function createSession() {
+    return perform(async () => updateSession(await createAndSyncMode(), true))
+  }
+
+  async function setPermissionMode(mode: PermissionMode) {
+    preferredMode.value = mode
+    localStorage.setItem('astraops.permission_mode', mode)
+    const session = current.value
+    if (!session || !ready.value || modeChanging.value) return
+    modeChanging.value = true
+    try {
+      const updated = await api.setPermissionMode(session.thread_id, mode)
+      if (current.value?.thread_id === session.thread_id) {
+        current.value = { ...current.value, permission_mode: updated.mode }
+      }
+      permissionRevision.value++
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '切换权限模式失败，请稍后重试。'
+      notice.value = { message, error: true }
+    } finally {
+      modeChanging.value = false
+    }
+  }
+
+  async function send(command?: string) {
+    const text = command ?? prompt.value.trim()
+    if (!canCompose.value || (!command && !canSend.value)) return
     const previousCount = current.value?.message_count ?? 0
     const sent = await perform(async () => {
       outgoing.value = { role: 'user', content: text }
-      prompt.value = ''
-      const session = current.value ?? await api.create()
-      if (!current.value) updateSession(session, true)
-      await receiveTurn(api.chat(session.thread_id, text), true)
+      if (!command) prompt.value = ''
+      if (!current.value && !/^\/(new|use|resume)(?:\s|$)/i.test(text)) {
+        updateSession(await createAndSyncMode(), true)
+      }
+      await receiveTurn(api.chat(current.value?.thread_id, text), true)
     })
     outgoing.value = undefined
-    if (!sent && !disposed && (current.value?.message_count ?? 0) <= previousCount) prompt.value = text
+    if (!sent && !disposed && (current.value?.message_count ?? 0) <= previousCount) {
+      if (!command) prompt.value = text
+      if (text.startsWith('/') && notice.value?.error) {
+        commandError.value = notice.value.message
+        notice.value = undefined
+      }
+    }
   }
 
-  function decide(approved: boolean) {
+  async function decide(approved: boolean, scope: ApprovalScope = 'once') {
     const session = current.value
     const pending = session?.pending_approval
-    if (!session || !pending) return
-    void perform(() => receiveTurn(api.approve(session.thread_id, pending.id, approved), true, true))
+    if (!session || !pending || busy.value || disposed) return
+    decidingApprovalId.value = pending.id
+    try {
+      await perform(() => receiveTurn(api.approve(session.thread_id, pending.id, approved, scope), true, true))
+    } finally {
+      decidingApprovalId.value = undefined
+    }
   }
 
   onMounted(refresh)
@@ -261,6 +393,8 @@ export function useStudio() {
   return {
     connection, health, busy, current, sessions, prompt, messages, notice, ready, approval, canCompose, sessionStatus,
     lastUserIndex, activeActivityIndex, activityPanels, planPanels, historyActivity,
-    refresh, selectSession, createSession, send, decide,
+    commands, timeline, goalPanels, showTrace, commandError, waiting, canSend,
+    permissionMode, modeChanging, setPermissionMode,
+    refresh, selectSession, createSession, send, decide, permissionRevision,
   }
 }

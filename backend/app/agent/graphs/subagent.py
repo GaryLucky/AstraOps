@@ -23,7 +23,7 @@ class SubagentEngine:
         max_steps: int = 12,
     ) -> None:
         self.model = model
-        self.tools = tools
+        self.tools = [tool for tool in tools if tool.name in {"read_file", "glob"}]
         self.workspace = workspace.resolve()
         self.max_steps = max_steps
 

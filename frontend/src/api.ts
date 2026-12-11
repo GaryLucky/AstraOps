@@ -18,20 +18,54 @@ export interface Message {
   content: string
 }
 
+export type ApprovalScope = 'once' | 'file' | 'task'
+export type PermissionMode = 'read_only' | 'auto' | 'auto_review'
+export interface PermissionGrant {
+  id: string
+  actor: string
+  path: string
+  directory: boolean
+  task_id: string | null
+  version: number
+}
+export interface PermissionEvent {
+  seq: number
+  at: number
+  actor: string
+  tool: string
+  event: string
+}
+
 export interface Approval {
+  request_id: string
+  role: 'lead' | 'teammate'
+  actor: string
+  task_id: string | null
+  version: number
+  cwd: string
+  target: string | null
+  grantable: boolean
+  directory: string | null
+  sensitive: boolean
+  diff: string
+  expires_at?: number
+  created: number
   id: string
   tool: string
   intent?: string | null
+  review_note?: string | null
   reason: string
   args: Record<string, unknown>
 }
 
 export type ActivityKind =
   'context' | 'model_start' | 'model_result' | 'model_error' | 'approval_wait' |
-  'approval_allow' | 'approval_reject' | 'tool_blocked' | 'tool_start' | 'tool_result' |
+  'approval_allow' | 'approval_reject' | 'review_allow' | 'review_reject' | 'review_escalate' |
+  'tool_blocked' | 'tool_start' | 'tool_result' |
   'tool_error' | 'goal_check' | 'turn_end' | 'turn_limit'
 
 export interface ActivityEvent {
+  actor?: string | null
   kind: ActivityKind
   tool?: string | null
   duration_ms?: number | null
@@ -53,9 +87,58 @@ interface TurnPlan {
   items: TodoItem[]
 }
 
+export interface CommandSpec {
+  name: string
+  aliases: string[]
+  description: string
+  usage: string
+}
+
+export interface GoalEvent {
+  condition: string
+  state: 'active' | 'achieved' | 'failed' | 'cleared' | 'replaced' | 'error'
+  iterations: number
+  duration: number
+  tokens: number
+  reason: string
+}
+
+export interface GoalPanel {
+  message_index: number | null
+  events: GoalEvent[]
+}
+
+export interface CommandCard {
+  name: string
+  prompt: string
+  summary: string
+  model_id: string
+  message_count: number
+  status: string | null
+  turns: number
+  tokens: number
+  scheduled_jobs: number
+  goal: GoalPanel | null
+  history: Message[]
+  sessions: SessionSummary[]
+  events: ActivityEvent[]
+  graph: Record<string, string[]>
+  mermaid?: string
+  enabled: boolean | null
+}
+
+export interface CommandRecord {
+  id: number
+  position: number
+  card: CommandCard
+}
+
 export interface Session extends SessionSummary {
+  commands: CommandRecord[]
+  goals: GoalPanel[]
   messages: Message[]
   goal: string | null
+  permission_mode?: PermissionMode
   pending_approval: Approval | null
   scheduled_jobs?: number
   team_sync?: boolean
@@ -75,7 +158,7 @@ export interface TurnResult {
   outcome: TurnOutcome | null
 }
 
-type StreamUpdate = { type: 'start'; turn: number } | { type: 'delta'; text: string } |
+type StreamUpdate = { type: `permission.${string}`; event: Record<string, unknown> } | { type: 'goal'; event: GoalEvent } | { type: 'start'; turn: number } | { type: 'delta'; text: string } |
   { type: 'activity'; event: ActivityEvent } | { type: 'plan'; items: TodoItem[] }
 type StreamFrame = StreamUpdate | { type: 'result'; data: TurnResult } |
   { type: 'error'; status: number; code: string; message: string }
@@ -156,13 +239,23 @@ function streamRequest(path: string, body: RequestBody): StreamRequest {
 }
 
 export const api = {
+  commands: () => request<CommandSpec[]>('/commands'),
   health: () => request<Health>('/health'),
   sessions: () => request<{ sessions: SessionSummary[] }>('/sessions'),
   create: () => request<Session>('/sessions', {}),
   detail: (threadId: string) => request<Session>('/sessions/detail?' + new URLSearchParams({ thread_id: threadId })),
-  chat: (threadId: string, prompt: string) =>
-    streamRequest('/chat/stream', { thread_id: threadId, prompt }),
-  approve: (threadId: string, interruptId: string, approved: boolean) =>
-    streamRequest('/chat/approval/stream', { thread_id: threadId, interrupt_id: interruptId, approved }),
+  chat: (threadId: string | undefined, prompt: string) =>
+    streamRequest('/chat/stream', threadId ? { thread_id: threadId, prompt } : { prompt }),
+  permissions: (thread_id: string) => request<{ mode?: PermissionMode; pending: Approval[]; grants: PermissionGrant[] }>(
+    '/permissions/pending?' + new URLSearchParams({ thread_id })),
+  setPermissionMode: (thread_id: string, mode: PermissionMode) =>
+    request<{ thread_id: string; mode: PermissionMode }>('/permissions/mode', { thread_id, mode }),
+  audit: (thread_id: string) => request<{ events: PermissionEvent[] }>(
+    '/permissions/audit?' + new URLSearchParams({ thread_id, limit: '25' })),
+  revoke: (thread_id: string, grant_id: string) => request('/permissions/revoke', { thread_id, grant_id }),
+  decideWorker: (thread_id: string, request_id: string, approved: boolean, scope: ApprovalScope) =>
+    request('/permissions/decision', { thread_id, request_id, approved, scope }),
+  approve: (threadId: string, interruptId: string, approved: boolean, scope: ApprovalScope) =>
+    streamRequest('/chat/approval/stream', { thread_id: threadId, interrupt_id: interruptId, approved, scope }),
   poll: (threadId: string) => streamRequest('/chat/poll/stream', { thread_id: threadId }),
 }

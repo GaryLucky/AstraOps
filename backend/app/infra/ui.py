@@ -505,6 +505,9 @@ class TerminalUI:
                 intent_txt = interrupt_value.get("intent") if isinstance(interrupt_value, dict) else None
                 suffix = f" | Intent: {intent_txt}" if isinstance(intent_txt, str) and intent_txt.strip() else ""
                 print(f"\n[Permission Interrupt] {reason}{suffix}")
+                if isinstance(interrupt_value, dict):
+                    print(json.dumps({k: interrupt_value.get(k) for k in
+                          ("actor", "tool", "task_id", "cwd", "args", "directory", "diff")}, ensure_ascii=False))
                 return
 
             if isinstance(interrupt_value, dict):
@@ -516,9 +519,15 @@ class TerminalUI:
                 grid = Table.grid(padding=(0, 2))
                 grid.add_column(style="bold yellow", justify="right")
                 grid.add_column()
-                grid.add_row("Tool", f"[bold white]{tool_name}[/bold white]")
+                grid.add_row("Tool", Text(tool_name, style="bold white"))
+                for key in ("actor", "task_id", "cwd", "directory", "diff"):
+                    if interrupt_value.get(key):
+                        grid.add_row(key, Text(str(interrupt_value[key])))
                 if isinstance(intent_txt, str) and intent_txt.strip():
                     grid.add_row("Intent", Text(intent_txt.strip(), style="bold bright_cyan"))
+                review_note = interrupt_value.get("review_note")
+                if isinstance(review_note, str) and review_note.strip():
+                    grid.add_row("Auto Review", Text(review_note.strip(), style="bold yellow"))
                 grid.add_row("Reason", Text(str(reason), style="yellow"))
                 grid.add_row("Arguments", Syntax(args_json, "json", theme="monokai", word_wrap=True))
                 body: Any = grid

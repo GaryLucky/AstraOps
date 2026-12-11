@@ -15,12 +15,35 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 | 方法 | 路径 | 输入 | 成功响应 |
 |---|---|---|---|
 | GET | `/health` | 无 | 200 · `Health` |
+| GET | `/commands` | 无 | 200 · Web 命令数组，含 `name`、`aliases`、`usage` 和 `description` |
 | GET | `/sessions` | `limit` 整数，默认 30，范围 1–100 | 200 · `{"sessions":[SessionSummary]}`，最新会话优先 |
 | POST | `/sessions` | `{}` | 201 · `Session`，服务生成 ID 并保存空会话 |
 | GET | `/sessions/detail` | `thread_id` 查询参数 | 200 · `Session` |
+| GET | `/permissions/pending` | `thread_id` 查询参数 | 200 · 返回当前会话权限模式 `mode`、待审批项 `pending` 与有效授权 `grants` |
+| POST | `/permissions/mode` | `{"thread_id":"…","mode":"read_only" \| "auto" \| "auto_review"}` | 200 · 切换当前会话权限模式（只读 / 默认 / 独立审查 Agent 自动审批） |
 | POST | `/chat` | `{"thread_id":"…","prompt":"…"}` | 200 · `TurnResult` |
 | POST | `/chat/approval` | `{"thread_id":"…","interrupt_id":"…","approved":true}` | 200 · `TurnResult` |
 | POST | `/chat/poll` | `{"thread_id":"…"}` | 200 · `TurnResult`。恢复处于 `defer` 或有待消费入站事件的会话。服务端后台也会处理到期定时任务和队友回信。无可处理事件时 `outcome` 为 `null` |
+
+| 方法 | 权限路径 | 输入 | 成功响应 |
+|---|---|---|---|
+| GET | `/permissions/pending` | `thread_id` | `{"pending":[...],"grants":[...]}`，按创建时间列出主代理和队友的审批 |
+| POST | `/permissions/decision` | `{"thread_id":"…","request_id":"…","approved":true,"scope":"once"}` | 队友返回 `{"resolved":true}`，主代理另含 `result: TurnResult` |
+| GET | `/permissions/grants` | `thread_id` | `{"grants":[...]}`，含授权 ID、代理、任务版本、路径和是否覆盖子目录 |
+| POST | `/permissions/revoke` | `{"thread_id":"…","grant_id":"…"}` | `{"revoked":true}`，只影响后续调用 |
+| GET | `/permissions/audit` | `thread_id`、`limit`（默认 50，范围 1–100）、`offset`（默认 0） | `{"events":[...]}`，按 `seq` 倒序返回审计元数据，`at` 为 Unix 秒 |
+
+### 审批契约
+
+审批卡片的 `role` 为 `lead` 或 `teammate`，`actor` 标识申请者。另含 `request_id`、`task_id`、`version`、`cwd`、`target`、`diff`、`sensitive`、`grantable` 和 `directory`。队友卡片的 `expires_at` 为 Unix 秒，默认有效期 600 秒。敏感文件只返回路径，不提供正文与差异。审批数据仅供本地用户查看，避免将完整参数写入应用日志。
+
+主代理继续使用 `Session.pending_approval.id` 作为 `/chat/approval` 或其流式接口的 `interrupt_id`。这些接口和 `/permissions/decision` 均兼容只传 `approved` 的单次决定。可选字段 `scope` 支持以下值。
+
+- `once` 为默认值，只批准当前调用。服务端会重新核对调用标识、参数指纹、角色、工作目录、任务版本和最新策略。
+- `file` 在 `grantable=true` 时允许该代理在当前任务内写入及编辑目标普通文件。
+- `task` 覆盖服务端给出的 `directory` 及其子目录。工作目录根部的文件自动收窄到该文件。未绑定正式任务时，授权随本次用户请求结束而失效。客户端不能指定任意路径。
+
+队友审批、查询和撤销均独立于聊天操作锁，主代理恢复执行仍需取得该锁。过期、重复或会话不匹配的决定返回 409 `STALE_APPROVAL`，授权已失效返回 409 `STALE_GRANT`，权限范围不适用返回 422 `INVALID_SCOPE`。客户端应重新读取待审批列表。队友决定成功表示已受理，工具的执行结果以调用记录和审计记录为准。
 
 ## 流式回复
 
@@ -29,6 +52,8 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 - `start` 携带 `turn`，标记一段模型输出的开始。
 - `delta` 携带 `text`，追加到当前模型输出。
 - `activity` 携带 `event`，包含 `kind` 和可用的工具名、耗时、Token 数，用于实时展示调用过程。
+- `permission.requested`、`permission.resolved`、`permission.expired` 和 `permission.revoked` 提示权限状态改变。客户端应重新查询 `/permissions/pending`，并在流结束后继续同步在线队友的请求。
+- `goal` 携带 `event`，按时间追加目标设置和每次核验的结果。最终以 `session.goals` 为准。
 - `plan` 携带 `items`，替换当前请求的完整执行计划。每项含 `content` 和 `status`（`pending`、`in_progress` 或 `completed`）。
 - `result` 的 `data` 是完整 `TurnResult`，客户端用其中的会话快照更新页面。
 - `error` 携带 `status`、`code` 和 `message`，用于流建立后发生的错误。
@@ -39,15 +64,18 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 
 - `Health` 字段为 `status`（`ok` 或 `setup_required`）、`version`、`workspace`（目录名）、`model_id`。模型配置缺失时保留页面和健康检查，依赖运行时的接口返回 503。
 - `SessionSummary` 字段为 `thread_id`、`title`、`status`、`tokens`、`message_count`。标题来自首条用户消息，空会话显示“新会话”。
-- `Session` 包含摘要字段，并返回最近 100 条用户与助手消息 `messages: [{role, content}]`、活动目标 `goal`（字符串或 `null`）、当前 `pending_approval`（对象或 `null`）及关联的活动定时任务数 `scheduled_jobs`（整数）。审批对象包含 `id`、`tool`、`intent`（模型意图说明或 `null`）、`reason`、`args`。
+- `Session` 包含摘要字段，并返回最近 100 条用户与助手消息 `messages: [{role, content}]`、活动目标 `goal`（字符串或 `null`）、会话权限模式 `permission_mode`（`read_only` / `auto` / `auto_review`）、当前 `pending_approval`（对象或 `null`）及关联的活动定时任务数 `scheduled_jobs`（整数）。审批对象包含 `id`、`tool`、`intent`（模型意图说明或 `null`）、`review_note`（独立审查 Agent 提示或 `null`）、`reason`、`args`。
 - `Session.activity` 提供最近的调用事件，分组字段为 `message_index`（对应 `messages` 的从零开始的索引）与 `events`。历史日志缺少消息关联或对应消息已不在返回范围时，`message_index` 为 `null`。
+- `Session.commands` 包含最近 30 条命令结果，每项含 `id`、`position` 和 `card`。`position` 表示该卡片之前有多少条可见消息。`card.prompt` 是原始命令，`card.name` 是标准命令名，其余字段按命令提供状态、会话列表、历史预览、调用记录等。记录保存在 `.agent/web_commands.sqlite`，不进入模型消息。
+- `/graph` 在 `outcome.reply_text` 和 `card.mermaid` 返回 LangGraph 生成的 Mermaid 源码，不含 Markdown 围栏。`card.graph` 兼容原有的节点邻接表。前端在本地按需渲染，旧卡片没有源码时仍显示节点列表。
+- `Session.goals` 按目标返回 `message_index` 和核验事件 `events`。事件包括 `condition`、`state`、`iterations`、`duration`（秒）、`tokens` 和 `reason`。
 - `Session.team_sync` 为布尔值。当前会话有在线队友或仍可处理的队友回信时为 `true`，工作台会定期刷新会话详情。
 - `Session.plans` 提供与当前消息列表关联的已保存执行计划，每组有 `message_index` 与 `items`。每个请求保留最近一次 `todo_write` 的清单。
 - `TurnResult` 字段为 `session` 和 `outcome`。后者包含 `status`、`reply_text`、`tokens`、`turns`。审批信息以返回的会话快照为准。处于 `defer` 时可限速轮询。
-- `prompt` 去除首尾空白后必须非空，最大 16,000 字符。网页支持普通消息及 `/goal`、`/status`、`/continue`。会话切换通过页面会话列表完成。Shell、启动子代理、连接 MCP 及运行工作流要求显式批准。
+- `prompt` 去除首尾空白后必须非空，最大 16,000 字符。命令用法见 `GET /commands`。`/goal` 条件最多 4000 个字符。`/new`、`/use` 和 `/resume` 可省略请求体中的 `thread_id`，客户端应使用返回的 `session.thread_id`。等待审批或后台结果时仍可查询状态，执行新任务需先处理等待事项。Shell、启动子代理、连接 MCP 及运行工作流要求显式批准。
 
 ## 错误与并发
 
-错误响应为 `{"code":"…","message":"…"}`。403 `LOCAL_ONLY` 或 `CROSS_ORIGIN` 表示请求未通过本机或同源检查。404 `SESSION_NOT_FOUND` 表示会话不存在。409 `WORKSPACE_BUSY` 表示另一请求正在使用运行时，`APPROVAL_REQUIRED` 表示应先处理当前审批，`STALE_APPROVAL` 表示审批已变化。客户端收到 409 后可刷新会话状态。415 `JSON_REQUIRED` 表示写请求格式有误，422 `INVALID_REQUEST` 表示输入不符合契约。503 `SETUP_REQUIRED` 表示服务尚未配置。运行时失败通过 500 `INTERNAL_ERROR` 或回合的 `error` 状态反馈。
+错误响应为 `{"code":"…","message":"…"}`。403 `LOCAL_ONLY` 或 `CROSS_ORIGIN` 表示请求未通过本机或同源检查。404 `SESSION_NOT_FOUND` 表示会话不存在。409 `WORKSPACE_BUSY` 表示另一请求正在使用运行时，`APPROVAL_REQUIRED` 表示应先处理当前审批，`STALE_APPROVAL` 表示审批已变化，`SESSION_EXISTS` 表示会话 ID 已被使用，`PENDING_WORK` 表示后台任务尚未完成。客户端收到 409 后可刷新会话状态。415 `JSON_REQUIRED` 表示写请求格式有误，422 `INVALID_REQUEST` 表示输入不符合契约。503 `SETUP_REQUIRED` 表示服务尚未配置。运行时失败通过 500 `INTERNAL_ERROR` 或回合的 `error` 状态反馈。
 
 v0.1 面向信任同一工作区的本机操作者。服务限制本机连接与 Host，浏览器写请求校验同源。工作区、模型及宿主授权由启动配置决定。多用户、远程访问和多工作进程部署需要单独的授权与隔离设计。

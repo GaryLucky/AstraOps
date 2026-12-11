@@ -13,7 +13,7 @@ from backend.app.agent.engines.bus.events import DomainEvent, EventBus
 from backend.app.infra.storage import append_line_resilient
 
 TRACE_METADATA_FIELDS = frozenset({
-    "action", "active", "chars", "compacted", "count", "duration_ms",
+    "actor", "role", "outcome", "request_id", "task_id", "action", "active", "chars", "compacted", "count", "duration_ms",
     "exit_code", "failed", "message_id", "messages", "messages_count", "met",
     "status", "tokens", "tool", "tool_calls", "tools_count", "turn", "turns",
 })
@@ -232,6 +232,16 @@ class CallChainTracer:
             return (
                 f"{C_TREE}├─{C_RESET} {C_GATE}[permission_gate]{C_RESET} "
                 f"{C_WHITE}{tool}{C_RESET} ▸ {badge_color}{C_BOLD}{action.upper()}{C_RESET}{intent_str}{reason}"
+            )
+
+        if t == "policy.reviewed":
+            action = str(p.get("action", "confirm"))
+            tool = p.get("tool", "")
+            badge_color = C_OK if action == "allow" else (C_WARN if action == "confirm" else C_ERR)
+            reason = f" {C_MUTED}— {p.get('reason')}{C_RESET}" if p.get("reason") else ""
+            return (
+                f"{C_TREE}│  └─{C_RESET} {C_LLM}[auto_review]{C_RESET} "
+                f"{C_WHITE}{tool}{C_RESET} ▸ {badge_color}{C_BOLD}{action.upper()}{C_RESET}{reason}"
             )
 
         if t == "tool.start":

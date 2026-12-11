@@ -120,7 +120,7 @@ class MailboxBus:
                 meta = msg.get("metadata", {})
                 req_id = meta.get("request_id", "")
                 mtype = msg.get("type", "")
-                if req_id and mtype.endswith("_response"):
+                if req_id and mtype in {"shutdown_response", "plan_approval_response"}:
                     self.resolve_protocol_response(
                         response_type=mtype,
                         request_id=req_id,
@@ -209,6 +209,7 @@ class MailboxBus:
         to_agent: str,
     ) -> bool:
         expected_map = {
+            "permission": "permission_response",
             "shutdown": "shutdown_response",
             "plan_approval": "plan_approval_response",
         }

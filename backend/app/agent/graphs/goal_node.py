@@ -149,9 +149,14 @@ class GoalEngine:
         met: bool,
         failed: bool,
         reason: str,
+        tokens: int | None = None,
+        error: bool = False,
     ) -> list[dict[str, Any]]:
         ev = {
             "type": "goal_status",
+            "message_id": (goal_state or {}).get("message_id"),
+            "tokens": max(0, tokens - goal_state.get("tokens_at_start", 0)) if goal_state and tokens is not None else 0,
+            "error": error,
             "condition": str(goal_state["condition"]) if goal_state else "",
             "active": active,
             "met": met,
@@ -198,6 +203,7 @@ class GoalEngine:
         goal_events: list[dict[str, Any]],
         consecutive_blocks: int,
         background_running: bool = False,
+        tokens: int = 0,
     ) -> tuple[StopDecision, dict[str, Any] | None, list[dict[str, Any]], int]:
         if background_running:
             return (
@@ -215,22 +221,24 @@ class GoalEngine:
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
             state["last_reason"] = reason
-            evs = self.record_event(goal_events, state, active=True, met=False, failed=False, reason=reason)
+            evs = self.record_event(
+                goal_events, state, active=True, met=False, failed=False, reason=reason, tokens=tokens, error=True,
+            )
             return StopDecision("error", reason), state, evs, consecutive_blocks
 
         state["iterations"] = int(state.get("iterations", 0)) + 1
         state["last_reason"] = verdict.reason
 
+        evs = self.record_event(
+            goal_events, state, active=not (verdict.ok or verdict.impossible),
+            met=verdict.ok, failed=verdict.impossible, reason=verdict.reason, tokens=tokens,
+        )
         if verdict.ok:
-            evs = self.record_event(goal_events, state, active=False, met=True, failed=False, reason=verdict.reason)
             return StopDecision("achieved", verdict.reason), None, evs, 0
-
         if verdict.impossible:
-            evs = self.record_event(goal_events, state, active=False, met=False, failed=True, reason=verdict.reason)
             return StopDecision("failed", verdict.reason), None, evs, 0
 
         next_blocks = consecutive_blocks + 1
-        evs = self.record_event(goal_events, state, active=True, met=False, failed=False, reason=verdict.reason)
         if next_blocks > self.block_cap:
             return (
                 StopDecision(

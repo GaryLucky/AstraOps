@@ -54,6 +54,8 @@ class AgentState(TypedDict, total=False):
     goal_consecutive_blocks: int
 
     # Permission gate -> tool execution handoff
+    permission_batch: str
+    permission_tickets: dict[str, dict]
     approved_tool_call_ids: list[str]
     denied_tool_results: dict[str, str]
     compact_requested: bool

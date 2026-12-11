@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from backend.app.agent.engines.hooks_policy.models import (
+    DEFAULT_PERMISSION_MODE,
+    PermissionMode,
+    normalize_permission_mode,
+)
 from backend.app.core.environment import load_config_environment
 
 
@@ -15,7 +21,9 @@ class AstraConfig(BaseModel):
     workspace: Path = Field(default_factory=Path.cwd)
     model_id: str = "claude-3-5-sonnet-latest"
     evaluator_model_id: str | None = None
+    reviewer_model_id: str | None = None
     fallback_model_id: str | None = None
+    default_permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE
     provider: str | None = None
     api_key: str | None = None
     base_url: str | None = None
@@ -74,11 +82,19 @@ class AstraConfig(BaseModel):
             api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
             base_url = os.getenv("ANTHROPIC_BASE_URL") or None
 
+        raw_mode = (os.getenv("DEFAULT_PERMISSION_MODE") or "").strip()
+        try:
+            perm_mode = normalize_permission_mode(raw_mode) if raw_mode else DEFAULT_PERMISSION_MODE
+        except ValueError:
+            perm_mode = DEFAULT_PERMISSION_MODE
+
         return cls(
             workspace=(workspace or Path.cwd()).resolve(),
             model_id=model_id,
             evaluator_model_id=os.getenv("GOAL_EVALUATOR_MODEL_ID") or None,
+            reviewer_model_id=os.getenv("PERMISSION_REVIEW_MODEL_ID") or None,
             fallback_model_id=os.getenv("FALLBACK_MODEL_ID") or None,
+            default_permission_mode=perm_mode,
             provider=inferred_provider,
             api_key=api_key,
             base_url=base_url,

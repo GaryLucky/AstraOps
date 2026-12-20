@@ -4,7 +4,7 @@
 
 FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `127.0.0.1:8000` 和 Vue 开发服务的 `127.0.0.1:5173`。[前端启动说明](../frontend/README.md#本地开发)
 
-工作区由服务端环境变量 `ASTRAOPS_WEB_WORKSPACE` 指定，从源码运行时默认使用仓库的 `workspace/`。模型沿用 AstraOps 的 `.env` 配置。运行时持有工作区现有的排他锁，Web 服务与 CLI 分别使用独立工作区，或轮流打开同一工作区。
+工作区由服务端环境变量 `ASTRAOPS_WEB_WORKSPACE` 指定，从源码运行时默认使用仓库的 `workspace/`。Web 首次启动默认读取 `.env`，之后优先使用当前工作区保存的模型连接。运行时持有工作区现有的排他锁，Web 服务与 CLI 分别使用独立工作区，或轮流打开同一工作区。
 
 布局参考 hm-insurance 的 FastAPI 服务。Web 入口为 `backend.app.main:app`，共享配置和启动接线位于 `backend/app/core/`，聊天模块采用 router、service、schemas 三层。Agent 位于 `backend/app/agent/`，会话和审批继续存入现有的 LangGraph/SQLite 检查点。OpenAPI 位于 `/openapi.json`，交互文档位于 `/docs`。
 
@@ -15,6 +15,12 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 | 方法 | 路径 | 输入 | 成功响应 |
 |---|---|---|---|
 | GET | `/health` | 无 | 200 · `Health` |
+| GET | `/model-connection` | 无 | 200 · 当前协议 `active` 和各协议配置 `profiles`，密钥仅以 `has_api_key` 表示 |
+| POST | `/model-connection/test` | `ModelConnection` | 200 · `{"ok":true}`，发送一次简短模型请求，失败返回 502 |
+| POST | `/model-connection` | `ModelConnection` | 200 · 保存并使用该连接，返回最新配置。工作区忙时返回 409 |
+| GET | `/weixin/chat` | 无 | 200 · `enabled` 表示对话监听开关，`thread_id` 为独立微信会话，`error` 为最近一次异常提示 |
+| POST | `/weixin/chat` | `{"enabled":true}` 或 `{"enabled":false}` | 200 · 开启或关闭绑定账号单聊文字接入，返回相同的状态结构。重新扫码前需关闭对话 |
+| POST | `/weixin/pair` | `{"action":"open"}` 或 `{"action":"poll","attempt":"…","code":"…"}` | 200 · 微信绑定状态。`code` 仅在 `verify` 时填写。支持 `rebind` 重新扫码及 `cancel` 携带 `attempt` 停止等待 |
 | GET | `/commands` | 无 | 200 · Web 命令数组，含 `name`、`aliases`、`usage` 和 `description` |
 | GET | `/sessions` | `limit` 整数，默认 30，范围 1–100 | 200 · `{"sessions":[SessionSummary]}`，最新会话优先 |
 | POST | `/sessions` | `{}` | 201 · `Session`，服务生成 ID 并保存空会话 |
@@ -24,9 +30,10 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 | GET | `/skills/detail` | `source`、`name` 查询参数 | 200 · `SkillDetailResponse`（含完整 `body` 与覆盖状态） |
 | POST | `/skills` | `{"source":"workspace" \| "global","name":"…","description":"…","body":"…","overwrite":true}` | 200 · `SkillListingItem`，创建或更新工作区/全局 skill |
 | POST | `/skills/delete` | `{"source":"workspace" \| "global","name":"…"}` | 200 · `{"deleted":true}`，删除工作区/全局 skill |
+| POST | `/skills/enabled` | `{"source":"builtin" \| "workspace" \| "global","name":"…","enabled":false}` | 200 · 返回更新后的 `SkillListingItem`，重复设置相同状态时保持幂等 |
 | POST | `/skills/copy` | `{"name":"…","from_source":"…","to_source":"workspace" \| "global","overwrite":false}` | 200 · `SkillListingItem`，跨层复制/提升 skill |
 | GET | `/permissions/pending` | `thread_id` 查询参数 | 200 · 返回当前会话权限模式 `mode`、待审批项 `pending` 与有效授权 `grants` |
-| POST | `/permissions/mode` | `{"thread_id":"…","mode":"read_only" \| "auto" \| "auto_review"}` | 200 · 切换当前会话权限模式（只读 / 默认 / 独立审查 Agent 自动审批） |
+| POST | `/permissions/mode` | `{"thread_id":"…","mode":"read_only" \| "auto" \| "auto_review" \| "ai_full"}` | 200 · 切换当前会话权限模式（只读 / 默认 / 自动审批 / 全权 AI 闭环审批） |
 | POST | `/chat` | `{"thread_id":"…","prompt":"…"}` | 200 · `TurnResult` |
 | POST | `/chat/approval` | `{"thread_id":"…","interrupt_id":"…","approved":true}` | 200 · `TurnResult` |
 | POST | `/chat/poll` | `{"thread_id":"…"}` | 200 · `TurnResult`。恢复处于 `defer` 或有待消费入站事件的会话。服务端后台也会处理到期定时任务和队友回信。无可处理事件时 `outcome` 为 `null` |
@@ -69,20 +76,24 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 ## 数据
 
 - `Health` 字段为 `status`（`ok` 或 `setup_required`）、`version`、`workspace`（目录名）、`model_id`。模型配置缺失时保留页面和健康检查，依赖运行时的接口返回 503。
+- `ModelConnection` 包含 `provider`（`anthropic`、`openai` 或 `deepseek`）、`model_id`、`base_url`、`api_key` 和 `auth_mode`。地址留空使用协议默认值，认证方式默认 `api_key`，Claude 另支持 `bearer`。密钥留空时仅沿用同协议、地址和认证方式下已有的凭据。首次配置可在 `setup_required` 状态直接保存。
 - `SessionSummary` 字段为 `thread_id`、`title`、`status`、`tokens`、`message_count`。标题持久化保存在 `.agent/sessions.sqlite`（默认锁定首条用户消息，不受后续上下文压缩影响，也可随时重命名），空会话显示“新会话”。
 - `Session` 包含摘要字段，并返回最近 100 条用户与助手消息 `messages: [{role, content}]`、活动目标 `goal`（字符串或 `null`）、会话权限模式 `permission_mode`（`read_only` / `auto` / `auto_review`）、当前 `pending_approval`（对象或 `null`）及关联的活动定时任务数 `scheduled_jobs`（整数）。审批对象包含 `id`、`tool`、`intent`（模型意图说明或 `null`）、`review_note`（独立审查 Agent 提示或 `null`）、`reason`、`args`。
 - `Session.activity` 提供最近的调用事件，分组字段为 `message_index`（对应 `messages` 的从零开始的索引）与 `events`。历史日志缺少消息关联或对应消息已不在返回范围时，`message_index` 为 `null`。
 - `Session.commands` 包含最近 30 条命令结果，每项含 `id`、`position` 和 `card`。`position` 表示该卡片之前有多少条可见消息。`card.prompt` 是原始命令，`card.name` 是标准命令名，其余字段按命令提供状态、会话列表、历史预览、调用记录等。记录保存在 `.agent/web_commands.sqlite`，不进入模型消息。
+- `/weixin`（别名 `/wechat`）只创建命令卡片。前端对新卡片调用 `/weixin/pair` 的 `open` 操作，取得临时 `attempt` 和二维码 `image`（SVG data URL）或本地绑定状态。`poll` 长轮询返回 `waiting`、`scanned`、`verify`、`message`（等待绑定账号单聊）、`ready` 或 `expired`。工作区同时只保留一次绑定尝试，扫码等待 180 秒，单聊等待 90 秒。请勿记录请求体或将二维码存入历史。
 - `/graph` 在 `outcome.reply_text` 和 `card.mermaid` 返回 LangGraph 生成的 Mermaid 源码，不含 Markdown 围栏。`card.graph` 兼容原有的节点邻接表。前端在本地按需渲染，旧卡片没有源码时仍显示节点列表。
 - `Session.goals` 按目标返回 `message_index` 和核验事件 `events`。事件包括 `condition`、`state`、`iterations`、`duration`（秒）、`tokens` 和 `reason`。
 - `Session.team_sync` 为布尔值。当前会话有在线队友或仍可处理的队友回信时为 `true`，工作台会定期刷新会话详情。
 - `Session.plans` 提供与当前消息列表关联的已保存执行计划，每组有 `message_index` 与 `items`。每个请求保留最近一次 `todo_write` 的清单。
 - `TurnResult` 字段为 `session` 和 `outcome`。后者包含 `status`、`reply_text`、`tokens`、`turns`。审批信息以返回的会话快照为准。处于 `defer` 时可限速轮询。
 - `prompt` 去除首尾空白后必须非空，最大 16,000 字符。命令用法见 `GET /commands`。`/goal` 条件最多 4000 个字符。`/new`、`/use` 和 `/resume` 可省略请求体中的 `thread_id`，客户端应使用返回的 `session.thread_id`。等待审批或后台结果时仍可查询状态，执行新任务需先处理等待事项。Shell、启动子代理、连接 MCP 及运行工作流要求显式批准。
-- Skills 采用三层合并：**内置 `builtin`**（必定加载，名称保留不可覆盖，只读）、**工作区 `workspace`**（`<workspace>/skills/*/SKILL.md`，工作区内会话共享，优先于全局）、**外部全局 `global`**（默认 `~/.astraops/skills`，可由 `ASTRAOPS_GLOBAL_SKILLS_DIR` 指定，本机所有 Agent 可用）。主代理调用 `save_skill` 时，写入 `workspace` 遵循会话权限模式（`read_only` 需人工确认、`auto` 直接允许、`auto_review` 交审查 Agent），写入 `global` 一律需人工单次确认，覆盖内置名称直接拒绝。
+- `/skill` 直接返回技能清单，无需模型调用。`card.skills` 保存名称、描述、来源和状态的快照。`enabled` 表示启用开关，`effective` 表示可供模型加载，`shadowed_by` 表示优先级更高的来源。
+- 内置 `builtin` 只读，按工作区启停，停用后仍保留名称。工作区 `workspace` 使用 `<workspace>/skills/*/SKILL.md`，启用时优先于同名全局技能。全局 `global` 默认使用 `~/.astraops/skills`，可通过 `ASTRAOPS_GLOBAL_SKILLS_DIR` 指定，启停影响共享该目录的工作区。
+- 主代理调用 `save_skill` 写入工作区遵循会话权限模式，写入全局需人工单次确认。`delete_skill` 和 `set_skill_enabled` 均需人工单次确认。
 
 ## 错误与并发
 
 错误响应为 `{"code":"…","message":"…"}`。403 `LOCAL_ONLY` 或 `CROSS_ORIGIN` 表示请求未通过本机或同源检查。404 `SESSION_NOT_FOUND` 表示会话不存在。409 `WORKSPACE_BUSY` 表示另一请求正在使用运行时，`APPROVAL_REQUIRED` 表示应先处理当前审批，`STALE_APPROVAL` 表示审批已变化，`SESSION_EXISTS` 表示会话 ID 已被使用，`PENDING_WORK` 表示后台任务尚未完成。客户端收到 409 后可刷新会话状态。415 `JSON_REQUIRED` 表示写请求格式有误，422 `INVALID_REQUEST` 表示输入不符合契约。503 `SETUP_REQUIRED` 表示服务尚未配置。运行时失败通过 500 `INTERNAL_ERROR` 或回合的 `error` 状态反馈。
 
-v0.1 面向信任同一工作区的本机操作者。服务限制本机连接与 Host，浏览器写请求校验同源。工作区、模型及宿主授权由启动配置决定。多用户、远程访问和多工作进程部署需要单独的授权与隔离设计。
+v0.1 面向信任同一工作区的本机操作者。服务限制本机连接与 Host，浏览器写请求校验同源。工作区及宿主授权由启动配置决定，模型可在设置页切换。多用户、远程访问和多工作进程部署需要单独的授权与隔离设计。

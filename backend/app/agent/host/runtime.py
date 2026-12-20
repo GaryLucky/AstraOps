@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -32,10 +32,12 @@ from backend.app.agent.graphs.main_graph import build_main_agent_graph
 from backend.app.agent.graphs.subagent import SubagentEngine
 from backend.app.agent.graphs.team_graph import TeamEngine
 from backend.app.agent.graphs.workflow_graph import WorkflowEngine
+from backend.app.agent.engines.skills.catalog import format_skills, skill_summaries
 from backend.app.agent.host.commands import CommandError, continuation_target, help_text, parse_command
 from backend.app.agent.host.sessions import SessionTitleStore, format_session_row, format_sessions
 from backend.app.infra.checkpointer import DurableSqliteSaver
 from backend.app.infra.locking import file_lock
+from backend.app.infra.llm import ScriptedChatModel
 from backend.app.infra.model_factory import build_chat_model
 from backend.app.infra.text import extract_message_text, message_role
 from backend.app.infra.tracing import CallChainTracer
@@ -54,6 +56,31 @@ class TurnOutcome:
     turns: int = 0
     tokens: int = 0
     pending_interrupts: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _runtime_models(
+    config: AstraConfig,
+    worker: BaseChatModel | None = None,
+    evaluator: BaseChatModel | None = None,
+    reviewer: BaseChatModel | None = None,
+    fallback: BaseChatModel | None = None,
+):
+    def build(name: str, limit: int) -> BaseChatModel:
+        return build_chat_model(
+            name, provider=config.provider, api_key=config.api_key, base_url=config.base_url,
+            auth_mode=config.auth_mode, max_tokens=limit,
+        )
+
+    worker = worker or build(config.model_id, config.default_max_tokens)
+    evaluator = evaluator or (build(config.evaluator_model_id, 1024) if config.evaluator_model_id else worker)
+    if reviewer is None:
+        if config.reviewer_model_id:
+            reviewer = build(config.reviewer_model_id, 1024)
+        elif not isinstance(evaluator, ScriptedChatModel):
+            reviewer = evaluator
+    if fallback is None and config.fallback_model_id:
+        fallback = build(config.fallback_model_id, config.default_max_tokens)
+    return worker, evaluator, reviewer, fallback
 
 
 class AstraRuntime:
@@ -83,59 +110,12 @@ class AstraRuntime:
         self._lock_cm = file_lock(self.workspace / ".agent" / "session.lock", non_blocking=True)
         self._lock_held = False
 
-        # Models
-        self.worker_model = worker_model or build_chat_model(
-            config.model_id,
-            provider=config.provider,
-            api_key=config.api_key,
-            base_url=config.base_url,
-            max_tokens=config.default_max_tokens,
+        self.worker_model, self.evaluator_model, self.reviewer_model, self.fallback_model = _runtime_models(
+            config, worker_model, evaluator_model, reviewer_model, fallback_model,
         )
-        self.evaluator_model = evaluator_model or (
-            build_chat_model(
-                config.evaluator_model_id,
-                provider=config.provider,
-                api_key=config.api_key,
-                base_url=config.base_url,
-                max_tokens=1024,
-            )
-            if config.evaluator_model_id
-            else self.worker_model
-        )
-        self.fallback_model = fallback_model or (
-            build_chat_model(
-                config.fallback_model_id,
-                provider=config.provider,
-                api_key=config.api_key,
-                base_url=config.base_url,
-                max_tokens=config.default_max_tokens,
-            )
-            if config.fallback_model_id
-            else None
-        )
-
-        from backend.app.infra.llm import ScriptedChatModel
-
-        effective_aux = (
-            aux_model
-            if aux_model is not None
-            else (None if isinstance(self.worker_model, ScriptedChatModel) else self.worker_model)
-        )
-        self.reviewer_model = (
-            reviewer_model
-            if reviewer_model is not None
-            else (
-                build_chat_model(
-                    config.reviewer_model_id,
-                    provider=config.provider,
-                    api_key=config.api_key,
-                    base_url=config.base_url,
-                    max_tokens=1024,
-                )
-                if config.reviewer_model_id
-                else (None if isinstance(self.evaluator_model, ScriptedChatModel) else self.evaluator_model)
-            )
-        )
+        effective_aux = aux_model
+        if effective_aux is None and not isinstance(self.worker_model, ScriptedChatModel):
+            effective_aux = self.worker_model
 
         # 1. Bus Engine (#1) + Durable Call-Chain Flight Recorder
         self.bus = AstraBus(self.workspace, default_thread_id=default_thread_id)
@@ -229,11 +209,28 @@ class AstraRuntime:
         self._base_tools = self._assemble_builtin_tools()
 
         # 13. Main LangGraph (#13)
-        self.graph = build_main_agent_graph(
+        self.graph = self._build_graph(config, self.worker_model, self.fallback_model)
+
+    def switch_models(self, config: AstraConfig, persist: Callable[[], None]) -> None:
+        """Called while the host holds the chat operation lock. Keep sessions and engines alive."""
+        worker, evaluator, reviewer, fallback = _runtime_models(config)
+        graph = self._build_graph(config, worker, fallback)
+        persist()
+        self.config = config
+        self.graph = graph
+        self.worker_model, self.fallback_model = worker, fallback
+        self.evaluator_model, self.reviewer_model = evaluator, reviewer
+        self.goal.evaluator.model = evaluator
+        self.permissions.reviewer.model = reviewer
+        self.memory.model = self.compaction.model = worker
+        self.team.model = self.subagent.model = self.workflow.model = worker
+
+    def _build_graph(self, config: AstraConfig, worker: BaseChatModel, fallback: BaseChatModel | None):
+        return build_main_agent_graph(
             permissions=self.permissions,
-            config=self.config,
-            worker_model=self.worker_model,
-            fallback_model=self.fallback_model,
+            config=config,
+            worker_model=worker,
+            fallback_model=fallback,
             bus=self.bus,
             memory_engine=self.memory,
             skill_engine=self.skills,
@@ -271,7 +268,10 @@ class AstraRuntime:
             skill_engine=self.skills,
             cron_engine=self.cron,
             mcp_engine=self.mcp,
-            reserved_tool_names_getter=lambda: prelim_names | {"load_skill", "save_skill", "schedule_cron", "list_crons", "cancel_cron", "connect_mcp", "subagent"},
+            reserved_tool_names_getter=lambda: prelim_names | {
+                "load_skill", "save_skill", "list_skills", "delete_skill", "set_skill_enabled",
+                "schedule_cron", "list_crons", "cancel_cron", "connect_mcp", "subagent",
+            },
             subagent_runner=self.subagent.arun,
         )
         return [*fs_tools, *task_tools, *svc_tools, wf_tool, *team_tools]
@@ -471,6 +471,8 @@ class AstraRuntime:
             await self.graph.ainvoke(input_state, cfg)
             return await self._extract_outcome(cfg, prev_count)
 
+        if name == "skill":
+            return TurnOutcome(status="command", reply_text=format_skills(skill_summaries(self.skills)), tokens=cur_tokens)
         if name == "sessions":
             return TurnOutcome(
                 status="command",

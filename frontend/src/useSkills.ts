@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { api, ApiError } from './api'
-import type { SkillDetail, SkillListing, SkillSource } from './api'
+import type { SkillDetail, SkillListing, SkillSource, SkillSummary } from './api'
 
 export const SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
 
@@ -8,6 +8,11 @@ export const SKILL_SOURCE_LABELS: Readonly<Record<SkillSource, string>> = {
   builtin: '内置',
   workspace: '工作区',
   global: '全局',
+}
+
+export function skillStatus(item: SkillSummary) {
+  if (!item.enabled) return '已停用'
+  return item.shadowed_by ? `被${SKILL_SOURCE_LABELS[item.shadowed_by]}覆盖` : '生效中'
 }
 
 export function useSkills() {
@@ -68,7 +73,7 @@ export function useSkills() {
       const saved = await api.saveSkill(source, name, description, body, overwrite)
       await loadCatalog()
       feedback.value = {
-        text: `已保存${SKILL_SOURCE_LABELS[source]} Skill「${saved.name}」，下一轮对话立即生效。`,
+        text: `已保存${SKILL_SOURCE_LABELS[source]} Skill「${saved.name}」 · ${skillStatus(saved)}`,
         error: false,
       }
       return saved
@@ -76,6 +81,27 @@ export function useSkills() {
       const text = error instanceof ApiError ? error.message : '保存 Skill 失败。'
       feedback.value = { text, error: true }
       return null
+    } finally {
+      saving.value = false
+    }
+  }
+
+  async function toggle(item: SkillListing) {
+    saving.value = true
+    feedback.value = null
+    try {
+      const updated = await api.setSkillEnabled(item.source, item.name, !item.enabled)
+      await loadCatalog()
+      if (feedback.value) return
+      const active = skills.value.find((s) => s.name === item.name && s.effective)
+      const state = active ? `当前使用${SKILL_SOURCE_LABELS[active.source]}版本` : '当前无生效版本'
+      feedback.value = {
+        text: `已${updated.enabled ? '启用' : '停用'}${SKILL_SOURCE_LABELS[item.source]}技能「${item.name}」，${state}。`,
+        error: false,
+      }
+    } catch (error) {
+      const text = error instanceof ApiError ? error.message : '更新技能状态失败。'
+      feedback.value = { text, error: true }
     } finally {
       saving.value = false
     }
@@ -144,6 +170,7 @@ export function useSkills() {
     loadCatalog,
     fetchDetail,
     save,
+    toggle,
     remove,
     copy,
   }

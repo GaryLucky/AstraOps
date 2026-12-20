@@ -11,6 +11,7 @@ from langchain_core.tools import BaseTool, tool
 from backend.app.agent.engines.cron import CronEngine
 from backend.app.agent.engines.mcp import MCPEngine
 from backend.app.agent.engines.skills import SkillEngine
+from backend.app.agent.engines.skills.catalog import format_skills, skill_summaries
 from backend.app.agent.engines.task_worktree import TaskWorktreeEngine
 
 
@@ -101,7 +102,27 @@ def build_runtime_service_tools(
     ) -> str:
         """Create or update a reusable skill (SKILL.md). Use scope='workspace' for skills shared in this workspace; 'global' makes it available to all AstraOps agents on this machine and always requires user approval. Built-in skill names are reserved. Name format: lowercase letters, digits, and '-'."""
         rec = skill_engine.save(scope, name, description, body, actor="agent")
-        return f"Saved {rec.source} skill '{rec.name}' -> {rec.path}. It is now listed in the skill catalog."
+        item = skill_engine.get_listing(rec.source, rec.name)
+        active = bool(item and item.effective)
+        return f"Saved {rec.source} skill '{rec.name}' -> {rec.path}. Effective: {active}."
+
+    @tool
+    def list_skills() -> str:
+        """List installed skills including disabled and shadowed entries, with their exact sources."""
+        return format_skills(skill_summaries(skill_engine))
+
+    @tool
+    def set_skill_enabled(name: str, source: Literal["builtin", "workspace", "global"], enabled: bool) -> str:
+        """Enable or disable a specific skill at the user's request. Global changes apply to all workspaces."""
+        item = skill_engine.set_enabled(source, name, enabled, actor="agent")
+        return f"{item.source} skill '{item.name}': enabled={item.enabled}, effective={item.effective}."
+
+    @tool
+    def delete_skill(name: str, source: Literal["workspace", "global"]) -> str:
+        """Delete a custom skill directory including attachments only when the user requests removal."""
+        if not skill_engine.delete(source, name, actor="agent"):
+            return f"Error: {source} skill '{name}' not found."
+        return f"Deleted {source} skill '{name}'."
 
     @tool
     def schedule_cron(
@@ -131,7 +152,10 @@ def build_runtime_service_tools(
 
     connect_mcp.description = f"Connect a host-configured MCP server. Available: {avail}"
 
-    tools: list[BaseTool] = [load_skill, save_skill, schedule_cron, list_crons, cancel_cron, connect_mcp]
+    tools: list[BaseTool] = [
+        load_skill, save_skill, list_skills, set_skill_enabled, delete_skill,
+        schedule_cron, list_crons, cancel_cron, connect_mcp,
+    ]
 
     if subagent_runner is not None:
 

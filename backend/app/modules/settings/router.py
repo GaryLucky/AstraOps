@@ -1,19 +1,25 @@
-"""FastAPI routes for three-tier Skill inspection, creation, editing, copying, and deletion."""
+"""FastAPI routes for model connections and three-tier Skill management."""
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
 from backend.app.agent.config import AstraConfig
 from backend.app.agent.engines.skills import SkillEngine, SkillSource
+from backend.app.infra.locking import LockBusyError
+from backend.app.infra.model_factory import build_chat_model
+from backend.app.infra.text import extract_message_text
 
 from ...core.errors import APIError
+from ...core.model_connections import ModelConnection, ModelConnections
 from ..chat.schemas import ErrorBody
 from .schemas import (
     CopySkillRequest,
     DeleteSkillRequest,
     SaveSkillRequest,
+    SetSkillEnabledRequest,
     SkillDetailResponse,
     SkillListingItem,
 )
@@ -23,6 +29,73 @@ router = APIRouter(
     tags=["Settings and skills"],
     responses={code: {"model": ErrorBody} for code in (404, 409, 422, 500)},
 )
+
+
+@router.get("/model-connection")
+async def model_connection(request: Request) -> dict:
+    return request.app.state.connections.public()
+
+
+def _resolve_model(request: Request, profile: ModelConnection) -> AstraConfig:
+    config = request.app.state.connections.config_for(profile)
+    if not config.api_key:
+        raise APIError(422, "MODEL_KEY_REQUIRED", "请输入该协议和接口地址对应的 API Key。")
+    return config
+
+
+@router.post("/model-connection/test")
+async def test_model_connection(body: ModelConnection, request: Request) -> dict:
+    cfg = _resolve_model(request, body)
+    try:
+        model = build_chat_model(cfg.model_id, provider=cfg.provider, api_key=cfg.api_key,
+                                 base_url=cfg.base_url, auth_mode=cfg.auth_mode, max_tokens=128)
+        result = await asyncio.wait_for(model.ainvoke("Reply with only OK."), timeout=20)
+    except Exception as exc:
+        code = getattr(exc, "status_code", None)
+        if isinstance(exc, TimeoutError):
+            message = "连接超时，请检查接口地址和网络。"
+        elif code in (401, 403):
+            message = "认证失败，请检查密钥、认证方式和模型访问权限。"
+        elif code == 429:
+            message = "模型服务限流或额度不足。"
+        elif isinstance(exc, ImportError):
+            message = "缺少模型依赖，请安装项目的 web 扩展。"
+        else:
+            message = "调用失败，请核对协议、接口地址和模型 ID。"
+        raise APIError(502, "MODEL_TEST_FAILED", message) from None
+    if not extract_message_text(result).strip():
+        raise APIError(502, "EMPTY_MODEL_REPLY", "模型未返回文本，请检查模型 ID 和协议。")
+    return {"ok": True}
+
+
+@router.post("/model-connection")
+async def save_model_connection(body: ModelConnection, request: Request) -> dict:
+    state = request.app.state
+    connections: ModelConnections = state.connections
+    cfg = _resolve_model(request, body)
+
+    def persist() -> None:
+        connections.save(body)
+
+    try:
+        chat = state.chat
+        if chat is None:
+            await state.start_chat(cfg, persist)
+        else:
+            async with chat.operation():
+                if chat.runtime.team.has_active_workers():
+                    raise APIError(409, "WORKSPACE_BUSY", "队友仍在执行任务，请稍后切换模型。")
+                chat.runtime.switch_models(cfg, persist)
+        state.config = cfg
+    except APIError:
+        raise
+    except LockBusyError:
+        raise APIError(409, "WORKSPACE_BUSY", "其他进程正在使用当前工作区。") from None
+    except OSError:
+        raise APIError(500, "MODEL_WRITE_FAILED", "无法保存模型配置，请检查工作区权限。") from None
+    except Exception:
+        raise APIError(422, "INVALID_MODEL", "模型初始化失败，请核对连接配置和模型依赖。") from None
+    return connections.public()
 
 
 def get_skill_engine(request: Request) -> SkillEngine:
@@ -87,6 +160,18 @@ async def save_skill(body: SaveSkillRequest, engine: SkillsDep) -> SkillListingI
     if listing is None:
         raise APIError(500, "INTERNAL_ERROR", "保存 skill 后读取目录状态失败。")
     return SkillListingItem.from_listing(listing)
+
+
+@router.post("/skills/enabled")
+async def set_skill_enabled(body: SetSkillEnabledRequest, engine: SkillsDep) -> SkillListingItem:
+    try:
+        return SkillListingItem.from_listing(engine.set_enabled(body.source, body.name, body.enabled))
+    except FileNotFoundError as exc:
+        raise APIError(404, "SKILL_NOT_FOUND", str(exc)) from exc
+    except ValueError as exc:
+        raise APIError(422, "INVALID_SKILL", str(exc)) from exc
+    except OSError as exc:
+        raise APIError(500, "SKILL_WRITE_FAILED", "无法写入技能状态，请检查目录权限。") from exc
 
 
 @router.post("/skills/delete")

@@ -12,7 +12,7 @@ from backend.app.agent.engines.hooks_policy.models import (
     PermissionMode,
     normalize_permission_mode,
 )
-from backend.app.core.environment import load_config_environment
+from backend.app.core.environment import infer_provider, load_config_environment, provider_credentials
 from backend.app.core.paths import default_global_skills_dir
 
 
@@ -26,7 +26,8 @@ class AstraConfig(BaseModel):
     fallback_model_id: str | None = None
     default_permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE
     provider: str | None = None
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
+    auth_mode: Literal["api_key", "bearer"] = "api_key"
     base_url: str | None = None
 
     max_turns: int = 40
@@ -64,25 +65,10 @@ class AstraConfig(BaseModel):
         provider = (os.getenv("LLM_PROVIDER") or "").strip().lower() or None
         model_id = (os.getenv("MODEL_ID") or "").strip() or "deepseek-chat"
 
-        inferred_provider = provider
-        if not inferred_provider:
-            lower_m = model_id.lower()
-            if "deepseek" in lower_m:
-                inferred_provider = "deepseek"
-            elif lower_m.startswith(("gpt-", "o1-", "o3-", "o4-")):
-                inferred_provider = "openai"
-            else:
-                inferred_provider = "anthropic"
-
-        if inferred_provider == "deepseek":
-            api_key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY")
-            base_url = os.getenv("DEEPSEEK_BASE_URL") or None
-        elif inferred_provider == "openai":
+        inferred_provider = "anthropic" if provider == "claude" else provider or infer_provider(model_id)
+        api_key, base_url, auth_mode = provider_credentials(inferred_provider)
+        if inferred_provider == "deepseek" and not api_key:
             api_key = os.getenv("OPENAI_API_KEY")
-            base_url = os.getenv("OPENAI_BASE_URL") or None
-        else:
-            api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
-            base_url = os.getenv("ANTHROPIC_BASE_URL") or None
 
         raw_mode = (os.getenv("DEFAULT_PERMISSION_MODE") or "").strip()
         try:
@@ -105,6 +91,7 @@ class AstraConfig(BaseModel):
             fallback_model_id=os.getenv("FALLBACK_MODEL_ID") or None,
             default_permission_mode=perm_mode,
             provider=inferred_provider,
+            auth_mode=auth_mode,
             api_key=api_key,
             base_url=base_url,
             max_turns=max_turns,

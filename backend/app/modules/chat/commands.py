@@ -6,6 +6,8 @@ import sqlite3
 import time
 from typing import Any
 
+from backend.app.agent.engines.skills import SkillEngine
+from backend.app.agent.engines.skills.catalog import skill_heading, skill_summaries
 from backend.app.agent.host.commands import Command
 
 from .schemas import CommandCard, CommandRecord, GoalEvent, GoalPanel, Message, Session, SessionSummary
@@ -86,7 +88,7 @@ def goal_panels(state: dict, indexes: dict[str, int]) -> list[GoalPanel]:
 async def command_card(
     command: Command, prompt: str, session: Session, *,
     turns: int, cleared: bool, list_sessions: Callable[[int], Awaitable[list[SessionSummary]]],
-    model_id: str, get_graph: Callable, permissions, session_titles=None,
+    model_id: str, get_graph: Callable, permissions, skills: SkillEngine, session_titles=None,
 ) -> CommandCard:
     name, arg = command.name, command.arg
     goal = session.goals[-1] if session.goals else None
@@ -109,6 +111,11 @@ async def command_card(
     elif name == "history":
         card.history = [Message(role=m.role, content=m.content[:500]) for m in session.messages[-int(arg or 10):]]
         card.summary = f"最近 {len(card.history)} 条对话 · 每条最多显示 500 字" if card.history else "暂无历史消息"
+    elif name == "weixin":
+        card.summary = "个人微信机器人"
+    elif name == "skill":
+        card.skills = skill_summaries(skills)
+        card.summary = skill_heading(card.skills)
     elif name == "sessions":
         card.sessions = await list_sessions(100)
         card.summary = f"最近的会话 · {len(card.sessions)}"

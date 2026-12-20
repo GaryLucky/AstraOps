@@ -5,6 +5,19 @@ export interface Health {
   model_id: string
 }
 
+export type ModelProvider = 'openai' | 'anthropic' | 'deepseek'
+export type ModelProfile = {
+  provider: ModelProvider
+  model_id: string
+  base_url: string
+  auth_mode: 'api_key' | 'bearer'
+}
+export type ModelInput = ModelProfile & { api_key: string }
+export type ModelSettings = {
+  active: ModelProvider
+  profiles: (ModelProfile & { has_api_key: boolean })[]
+}
+
 export interface SessionSummary {
   thread_id: string
   title: string
@@ -19,17 +32,21 @@ export interface Message {
 }
 
 export type ApprovalScope = 'once' | 'file' | 'task'
-export type PermissionMode = 'read_only' | 'auto' | 'auto_review'
+export type PermissionMode = 'read_only' | 'auto' | 'auto_review' | 'ai_full'
 export type SkillSource = 'builtin' | 'workspace' | 'global'
 
-export interface SkillListing {
+export interface SkillSummary {
   name: string
   description: string
   source: SkillSource
-  path: string
-  editable: boolean
+  enabled: boolean
   effective: boolean
   shadowed_by: SkillSource | null
+}
+
+export interface SkillListing extends SkillSummary {
+  path: string
+  editable: boolean
 }
 
 export interface SkillDetail extends SkillListing {
@@ -107,6 +124,18 @@ interface TurnPlan {
   items: TodoItem[]
 }
 
+export interface WeixinChatStatus {
+  enabled: boolean
+  thread_id: string
+  error: string
+}
+
+export interface WeixinPairResult {
+  status: 'waiting' | 'scanned' | 'verify' | 'message' | 'ready' | 'expired'
+  attempt?: string
+  image?: string | null
+}
+
 export interface CommandSpec {
   name: string
   aliases: string[]
@@ -141,6 +170,7 @@ export interface CommandCard {
   goal: GoalPanel | null
   history: Message[]
   sessions: SessionSummary[]
+  skills: SkillSummary[]
   events: ActivityEvent[]
   graph: Record<string, string[]>
   mermaid?: string
@@ -215,8 +245,8 @@ async function fetchApi(path: string, body?: RequestBody, signal?: AbortSignal):
   return response
 }
 
-async function request<T>(path: string, body?: RequestBody): Promise<T> {
-  const response = await fetchApi(path, body)
+async function request<T>(path: string, body?: RequestBody, signal?: AbortSignal): Promise<T> {
+  const response = await fetchApi(path, body, signal)
   const contentType = response.headers.get('Content-Type')?.toLowerCase()
   if (!contentType?.includes('application/json')) {
     throw new ApiError('API 返回了非 JSON 内容，请检查前端代理配置。', response.status)
@@ -259,8 +289,15 @@ function streamRequest(path: string, body: RequestBody): StreamRequest {
 }
 
 export const api = {
+  weixinChat: (enabled?: boolean) => request<WeixinChatStatus>('/weixin/chat',
+    enabled === undefined ? undefined : { enabled }),
+  weixinPair: (action: 'open' | 'rebind' | 'poll' | 'cancel', attempt = '', code = '', signal?: AbortSignal) =>
+    request<WeixinPairResult>('/weixin/pair', { action, attempt, code }, signal),
   commands: () => request<CommandSpec[]>('/commands'),
   health: () => request<Health>('/health'),
+  modelSettings: () => request<ModelSettings>('/model-connection'),
+  saveModel: (body: ModelInput) => request<ModelSettings>('/model-connection', body),
+  testModel: (body: ModelInput) => request<{ ok: boolean }>('/model-connection/test', body),
   sessions: () => request<{ sessions: SessionSummary[] }>('/sessions'),
   create: () => request<Session>('/sessions', {}),
   detail: (threadId: string) => request<Session>('/sessions/detail?' + new URLSearchParams({ thread_id: threadId })),
@@ -281,6 +318,8 @@ export const api = {
     streamRequest('/chat/approval/stream', { thread_id: threadId, interrupt_id: interruptId, approved, scope }),
   poll: (threadId: string) => streamRequest('/chat/poll/stream', { thread_id: threadId }),
   skills: () => request<SkillsCatalog>('/skills'),
+  setSkillEnabled: (source: SkillSource, name: string, enabled: boolean) =>
+    request<SkillListing>('/skills/enabled', { source, name, enabled }),
   skillDetail: (source: SkillSource, name: string) =>
     request<SkillDetail>('/skills/detail?' + new URLSearchParams({ source, name })),
   saveSkill: (source: 'workspace' | 'global', name: string, description: string, body: string, overwrite = true) =>

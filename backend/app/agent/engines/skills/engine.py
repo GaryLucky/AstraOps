@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Literal
 from uuid import uuid4
 import yaml
 
 from backend.app.agent.engines.bus.events import EventBus
+from backend.app.core.paths import bundled_skills_dir
 
 SkillSource = Literal["builtin", "workspace", "global"]
 SKILL_SOURCES: tuple[SkillSource, ...] = ("builtin", "workspace", "global")
@@ -90,6 +92,7 @@ class SkillListing:
     editable: bool
     effective: bool
     shadowed_by: SkillSource | None = None
+    enabled: bool = True
 
 
 def synchronized(method):
@@ -101,7 +104,7 @@ def synchronized(method):
 
 
 class SkillEngine:
-    """Three-tier skill registry merging `builtin` (always loaded, reserved), `workspace`, and `global` skills."""
+    """Merge enabled skills by priority, reserving built-in names even when disabled."""
 
     def __init__(
         self,
@@ -152,6 +155,11 @@ class SkillEngine:
             except (OSError, RuntimeError):
                 continue
 
+    def _disabled_marker(self, source: SkillSource, skill_md: Path) -> Path:
+        if source == "builtin":
+            return self.workspace / ".agent" / "disabled-skills" / f"{skill_md.parent.name}.disabled"
+        return skill_md.parent / ".astraops-disabled"
+
     def _compute_signature(self) -> tuple[tuple[str, str, int, int], ...]:
         entries: list[tuple[str, str, int, int]] = []
         for source, root in self.roots().items():
@@ -163,6 +171,9 @@ class SkillEngine:
                 except OSError:
                     continue
                 entries.append((source, str(skill_md), st.st_mtime_ns, st.st_size))
+                marker = self._disabled_marker(source, skill_md)
+                if marker.exists():
+                    entries.append((source, str(marker), 0, 0))
         return tuple(entries)
 
     def _ensure_fresh(self) -> None:
@@ -207,32 +218,18 @@ class SkillEngine:
                 self._by_source[(source, rec.name)] = rec
                 if source == "builtin":
                     self._builtin_names.add(rec.name)
+                enabled = not self._disabled_marker(source, skill_md).exists()
                 winner = self._skills.get(rec.name)
-                if winner is None:
+                shadowed_by = winner.source if winner else None
+                if source != "builtin" and rec.name in self._builtin_names:
+                    shadowed_by = "builtin"
+                effective = enabled and shadowed_by is None
+                if effective:
                     self._skills[rec.name] = rec
-                    self._listings.append(
-                        SkillListing(
-                            name=rec.name,
-                            description=rec.description,
-                            source=source,
-                            path=rec.path,
-                            editable=editable,
-                            effective=True,
-                            shadowed_by=None,
-                        )
-                    )
-                else:
-                    self._listings.append(
-                        SkillListing(
-                            name=rec.name,
-                            description=rec.description,
-                            source=source,
-                            path=rec.path,
-                            editable=editable,
-                            effective=False,
-                            shadowed_by=winner.source,
-                        )
-                    )
+                self._listings.append(SkillListing(
+                    name=rec.name, description=rec.description, source=source, path=rec.path,
+                    editable=editable, enabled=enabled, effective=effective, shadowed_by=shadowed_by,
+                ))
 
         self._last_signature = signature
         return dict(self._skills)
@@ -268,17 +265,57 @@ class SkillEngine:
     def format_catalog(self) -> str:
         self._ensure_fresh()
         if not self._skills:
-            return "(no skills installed)"
+            return "(no skills available)"
         return "\n".join(f"- {s.name} [{s.source}]: {s.description}" for s in self._skills.values())
 
     @synchronized
     def load_skill(self, name: str) -> str:
         self._ensure_fresh()
-        rec = self._skills.get((name or "").strip())
+        name = (name or "").strip()
+        rec = self._skills.get(name)
         if rec is None:
+            if any(item.name == name and not item.enabled for item in self._listings):
+                return f"Error: Skill '{name}' is disabled."
             available = ", ".join(self._skills) or "none"
             return f"Error: Unknown skill '{name}'. Available skills: {available}"
-        return f"<skill name=\"{rec.name}\" source=\"{rec.source}\">\n{rec.body}\n</skill>"
+        body = rec.body.replace("{{astra_python}}", sys.executable)
+        bundled = bundled_skills_dir()
+        if bundled:
+            body = body.replace("{{builtin_skills}}", str(bundled))
+        return f"<skill name=\"{rec.name}\" source=\"{rec.source}\">\n{body}\n</skill>"
+
+    @synchronized
+    def set_enabled(self, source: SkillSource, name: str, enabled: bool, *, actor: str = "user") -> SkillListing:
+        name = validate_skill_name(name)
+        item = self.get_listing(source, name)
+        if item is None:
+            raise FileNotFoundError(f"找不到 {source} skill '{name}'。")
+        if item.enabled == enabled:
+            return item
+        marker = self._disabled_marker(source, item.path)
+        if source == "builtin":
+            if not marker.parent.resolve().is_relative_to(self.workspace):
+                raise ValueError("非法的内置技能状态目录。")
+            marker.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self._writable_root(source)
+        if marker.is_symlink():
+            raise ValueError("Skill 状态文件不能是符号链接。")
+        if enabled:
+            marker.unlink(missing_ok=True)
+        else:
+            marker.touch()
+        self.scan()
+        updated = self.get_listing(source, name)
+        if updated is None:
+            raise FileNotFoundError(f"找不到 {source} skill '{name}'。")
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "skills.changed",
+                {"source": source, "name": name, "action": "enabled" if enabled else "disabled", "actor": actor},
+                source="skills",
+            )
+        return updated
 
     def _writable_root(self, source: str) -> tuple[Literal["workspace", "global"], Path]:
         if source == "builtin":
@@ -367,7 +404,7 @@ class SkillEngine:
         if target_dir == root or not target_dir.is_relative_to(root):
             raise ValueError("非法的 skill 目录路径。")
         skill_md = target_dir / "SKILL.md"
-        if not skill_md.is_file():
+        if not skill_md.is_file() or self.get_record(typed_source, clean_name) is None:
             return False
         shutil.rmtree(target_dir)
         self.scan()

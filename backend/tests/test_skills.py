@@ -9,6 +9,7 @@ import pytest
 from backend.app.agent.config import AstraConfig
 from backend.app.agent.engines.skills import MAX_SKILL_BODY, SkillEngine
 from backend.app.agent.host import AstraRuntime
+from backend.app.core.paths import bundled_skills_dir
 from backend.app.infra.llm import ScriptedChatModel
 from backend.app.main import create_app
 
@@ -40,6 +41,114 @@ def test_registry_merge_hot_reload_and_reserved_names(tmp_path):
     assert "changed and longer" in engine.load_skill("new-skill")
     engine.delete("workspace", "shared")
     assert "global" in engine.load_skill("shared")
+
+
+def test_enabled_state_persists_with_source_and_fallback(tmp_path):
+    builtin, shared = tmp_path / "builtin", tmp_path / "shared"
+    seed(builtin, "fixed", "built-in guidance")
+    seed(shared, "fixed", "invalid override")
+    first = SkillEngine(tmp_path / "one", fallback_dir=builtin, global_dir=shared)
+    second = SkillEngine(tmp_path / "two", fallback_dir=builtin, global_dir=shared)
+    first.set_enabled("builtin", "fixed", False)
+    assert "disabled" in first.load_skill("fixed")
+    assert "fixed" not in first.format_catalog()
+    assert first.get_listing("global", "fixed").shadowed_by == "builtin"
+    assert "built-in guidance" in second.load_skill("fixed")
+    with pytest.raises(ValueError):
+        first.save("workspace", "fixed", "desc", "forbidden")
+
+    first.save("global", "check", "shared", "shared steps")
+    first.save("workspace", "check", "local", "local steps")
+    assert "shared steps" in second.load_skill("check")
+    assert "local steps" in first.load_skill("check")
+    first.set_enabled("workspace", "check", False)
+    assert "shared steps" in first.load_skill("check")
+    second.set_enabled("global", "check", False)
+    assert "disabled" in first.load_skill("check")
+    first.save("workspace", "check", "updated", "updated steps")
+    restored = SkillEngine(first.workspace, fallback_dir=builtin, global_dir=shared)
+    assert not restored.get_listing("workspace", "check").enabled
+    assert "disabled" in restored.load_skill("fixed")
+    restored.set_enabled("workspace", "check", True)
+    assert "updated steps" in first.load_skill("check")
+    first.set_enabled("workspace", "check", False)
+    assert first.delete("workspace", "check")
+    first.save("workspace", "check", "new", "new steps")
+    assert "new steps" in first.load_skill("check")
+
+
+def test_toggle_api_and_disabled_details(tmp_path):
+    cfg = AstraConfig(workspace=tmp_path, skills_fallback_dir=bundled_skills_dir(), api_key="test")
+    app = create_app(cfg, runtime_factory=lambda c: AstraRuntime(c, worker_model=ScriptedChatModel()))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1234)) as client:
+        url = "/api/v1/skills"
+        identity = dict(source="builtin", name="skill-loader")
+        for enabled in (False, False, True):
+            response = client.post(url + "/enabled", json={**identity, "enabled": enabled})
+            assert response.status_code == 200
+            assert response.json()["effective"] == enabled
+            detail = client.get(url + "/detail", params=identity).json()
+            assert detail["enabled"] == enabled and "load_skill" in detail["body"]
+            assert ("skill-loader" in app.state.chat.runtime.skills.format_catalog()) == enabled
+        assert client.post(url + "/enabled", json={**identity, "enabled": "false"}).status_code == 422
+        assert client.post(url + "/enabled", json={**identity, "name": "../x", "enabled": False}).status_code == 422
+        assert client.post(url + "/enabled", json={**identity, "name": "absent", "enabled": True}).status_code == 404
+
+
+@pytest.mark.parametrize("mode", ["auto", "auto_review", "read_only"])
+async def test_lead_management_approval_and_teammate_loading(tmp_path, mode):
+    def call(tool, key, **args):
+        return AIMessage(content="", tool_calls=[dict(id=key, name=tool, args=args)])
+
+    target = dict(name="demo", source="workspace", intent="manage demo")
+    model = ScriptedChatModel(responses=[
+        call("load_skill", "guide", name="skill-creator"),
+        call("save_skill", "create", name="demo", description="example", body="test procedure", intent="save demo"),
+        call("load_skill", "loader", name="skill-loader"),
+        call("load_skill", "read", name="demo"),
+        AIMessage(content="created"),
+        call("set_skill_enabled", "disable", enabled=False, **target),
+        call("load_skill", "blocked", name="demo"),
+        AIMessage(content="disabled"),
+        call("list_skills", "list"),
+        call("set_skill_enabled", "enable", enabled=True, **target),
+        AIMessage(content="enabled"),
+        call("delete_skill", "cancel", **target), AIMessage(content="cancelled"),
+        call("delete_skill", "remove", **target), AIMessage(content="deleted"),
+    ])
+    rt = AstraRuntime(AstraConfig(workspace=tmp_path, skills_fallback_dir=bundled_skills_dir()),
+                      worker_model=model, permission_mode=mode,
+                      reviewer_model=ScriptedChatModel(responses=[AIMessage(content='{"verdict":"allow","reason":"ok"}')]))
+    try:
+        turn = await rt.submit("create and read demo")
+        if turn.status == "interrupted":
+            assert turn.pending_interrupts[0]["value"]["tool"] == "save_skill"
+            turn = await rt.resume_interrupt(True)
+        assert turn.reply_text == "created"
+        assert "test procedure" in model.calls[-1][-1].content
+        rt.team.model = ScriptedChatModel(responses=[AIMessage(content="ready")])
+        rt.team.spawn_teammate("helper", "stand by")
+        worker = rt.team._workers[(rt.default_thread_id, "helper")]
+        tools = {tool.name: tool for tool in rt.team._build_teammate_tools(worker)}
+        assert not {"delete_skill", "set_skill_enabled", "save_skill"}.intersection(tools)
+        for action, approved in [("disable", True), ("enable", True), ("cancel", False), ("remove", True)]:
+            turn = await rt.submit(action)
+            card = turn.pending_interrupts[0]["value"]
+            assert card["tool"] == ("set_skill_enabled" if action in ("disable", "enable") else "delete_skill")
+            assert not card["grantable"]
+            assert (await rt.resume_interrupt(approved)).status == "allow"
+            loaded = await tools["load_skill"].ainvoke({"name": "demo"})
+            if action == "disable":
+                assert "disabled" in loaded
+                assert any(getattr(msg, "tool_call_id", None) == "blocked" and "disabled" in msg.content
+                           for msg in model.calls[-1])
+                assert "demo [workspace]" not in model.calls[-1][0].content
+            elif action == "remove":
+                assert "Unknown skill" in loaded
+            else:
+                assert "test procedure" in loaded
+    finally:
+        await rt.aclose()
 
 
 @pytest.mark.parametrize("name", ["../escape", "Upper", "", "a/b"])

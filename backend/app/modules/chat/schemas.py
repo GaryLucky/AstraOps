@@ -3,10 +3,12 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
+from backend.app.agent.engines.skills.catalog import SkillSummary
+
 ThreadID = Annotated[str, StringConstraints(min_length=1)]
 SessionTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Prompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
-PermissionMode = Literal["read_only", "auto", "auto_review"]
+PermissionMode = Literal["read_only", "auto", "auto_review", "ai_full"]
 
 
 class Health(BaseModel):
@@ -154,6 +156,7 @@ class CommandCard(BaseModel):
     goal: GoalPanel | None = None
     history: list[Message] = Field(default_factory=list)
     sessions: list[SessionSummary] = Field(default_factory=list)
+    skills: list[SkillSummary] = Field(default_factory=list)
     events: list[ActivityEvent] = Field(default_factory=list)
     graph: dict[str, list[str]] = Field(default_factory=dict)
     mermaid: str = ""

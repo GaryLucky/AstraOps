@@ -9,11 +9,12 @@ import GoalCard from './GoalCard.vue'
 import TurnActivity from './TurnActivity.vue'
 import TurnExecution from './TurnExecution.vue'
 import { useStudio } from './useStudio'
+import type { SkillSummary } from './api'
 
 const {
   connection, health, busy, current, sessions, prompt, notice, ready, approval, canCompose, sessionStatus,
   lastUserIndex, activeActivityIndex, activityPanels, planPanels, historyActivity,
-  commands, timeline, goalPanels, showTrace, commandError, waiting, canSend,
+  commands, timeline, weixinCardId, goalPanels, showTrace, commandError, waiting, canSend,
   permissionMode, modeChanging, setPermissionMode,
   renaming, renameSession,
   refresh, selectSession, createSession, send, decide, permissionRevision,
@@ -27,6 +28,12 @@ const permissions = ref<InstanceType<typeof PermissionPanel>>()
 const counts = ref({ pending: 0, grants: 0 })
 const sidebarOpen = ref(false)
 const settingsOpen = ref(false)
+const initialSkill = ref<SkillSummary>()
+
+function openSettings(skill?: SkillSummary) {
+  initialSkill.value = skill
+  settingsOpen.value = true
+}
 const conversation = ref<HTMLElement>()
 const editor = ref<HTMLTextAreaElement>()
 const scrollbarWidth = ref(0)
@@ -272,9 +279,9 @@ function onPromptKey(event: KeyboardEvent) {
         class="settings-entry"
         type="button"
         :disabled="connection === 'connecting' || connection === 'offline'"
-        @click="settingsOpen = true"
+        @click="openSettings()"
       >
-        <span aria-hidden="true">⚙</span> 设置 · Skills
+        <span aria-hidden="true">⚙</span> 设置 · 技能与模型
       </button>
     </aside>
     <main class="workbench" :style="{ '--scrollbar-w': scrollbarWidth + 'px' }">
@@ -316,8 +323,8 @@ function onPromptKey(event: KeyboardEvent) {
             :events="historyActivity"
           />
           <template v-for="row in timeline" :key="(current?.thread_id ?? '') + ':' + (row.kind === 'message' ? row.index : 'c' + row.id)">
-            <CommandResult v-if="row.kind === 'command'" :card="row.card" :commands="commands" :busy="busy"
-              @fill="useExample" @run="send" @open="openSession" />
+            <CommandResult v-if="row.kind === 'command'" :card="row.card" :live-weixin="weixinCardId === row.id" :commands="commands" :busy="busy"
+              @fill="useExample" @run="send" @open="openSession" @manage-skill="openSettings" />
             <template v-else>
               <ChatMessage :message="row.message" />
               <GoalCard v-if="goalPanels.has(row.index)" :events="goalPanels.get(row.index)!"
@@ -436,6 +443,7 @@ function onPromptKey(event: KeyboardEvent) {
       </dl>
       <span class="version">v{{ health?.version || '0.1' }}</span>
     </aside>
-    <SettingsPanel v-if="settingsOpen" @close="settingsOpen = false" />
+    <SettingsPanel v-if="settingsOpen" :initial-skill="initialSkill" :setup="connection === 'setup'"
+      @model-saved="refresh" @close="settingsOpen = false" />
   </div>
 </template>

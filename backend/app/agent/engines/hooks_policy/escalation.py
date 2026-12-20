@@ -153,17 +153,29 @@ class PermissionBroker:
         with self.lock:
             cached = self.journal.get_review(call)
         if cached is not None:
-            return ReviewDecision(cached[0], cached[1])  # type: ignore[arg-type]
+            return ReviewDecision(cached[0], cached[1], cached[2])  # type: ignore[arg-type]
 
+        autonomous = self.get_mode(call.context.thread_id) == "ai_full"
         decision = await self.reviewer.evaluate(
-            call, args, intent=intent, active_request=active_request, diff=_preview(call, args)
+            call,
+            args,
+            intent=intent,
+            active_request=active_request,
+            diff=_preview(call, args),
+            autonomous=autonomous,
         )
+        if autonomous and decision.verdict == "confirm":
+            decision = ReviewDecision(
+                "deny",
+                decision.reason,
+                decision.alternative or "请缩小操作范围或改用工作区内无副作用的安全工具后重新提交 AI 审批。",
+            )
         first_save = False
         with self.lock:
             existing = self.journal.get_review(call)
             if existing is not None:
-                return ReviewDecision(existing[0], existing[1])  # type: ignore[arg-type]
-            self.journal.save_review(call, decision.verdict, decision.reason)
+                return ReviewDecision(existing[0], existing[1], existing[2])  # type: ignore[arg-type]
+            self.journal.save_review(call, decision.verdict, decision.reason, decision.alternative)
             first_save = True
         if first_save:
             self.notify(call, "reviewed", decision.verdict)

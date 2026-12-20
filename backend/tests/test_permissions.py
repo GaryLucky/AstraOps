@@ -529,3 +529,160 @@ async def test_cli_scope_options_and_eof(tmp_path):
     assert queue.get_nowait() is None
     queue.put_nowait("t")
     assert await _permission_answer({"tool": "bash"}, ui, queue) == "denied"
+
+
+async def test_ai_full_mode_closed_loop_reject_alternative_reattempt_and_zero_human_interrupts(tmp_path):
+    reviewer = ScriptedChatModel(
+        responses=[
+            # Turn 1 attempt 1: dangerous/broad command -> denied with concrete alternative!
+            AIMessage(
+                content=json.dumps(
+                    {
+                        "verdict": "deny",
+                        "reason": "通配批量清理范围过大，可能误伤正式源码。",
+                        "alternative": "请仅针对单个确认无用的临时检查产物执行精确清理，不要使用宽泛范围。",
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+            # Turn 1 attempt 2: worker adopts alternative -> AI re-reviews and approves!
+            AIMessage(
+                content=json.dumps(
+                    {
+                        "verdict": "allow",
+                        "reason": "已按审查建议缩小为单个临时产物操作，安全放行。",
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+            # Turn 2: even if reviewer outputs "confirm" or malformed JSON, ai_full never interrupts human!
+            AIMessage(content='{"verdict": "confirm", "reason": "存疑高风险命令"}'),
+            AIMessage(content="MALFORMED_OUTPUT"),
+        ]
+    )
+    rt = runtime_at(
+        tmp_path,
+        # Turn 1: unsafe call -> gets denied + alternative -> calls safer command -> reviewed & executed!
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "bash",
+                    "id": "aif_1",
+                    "args": {"command": "echo wipe_everything", "intent": "批量清理所有文件"},
+                }
+            ],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "bash",
+                    "id": "aif_2",
+                    "args": {"command": "echo clean_only_single_tmp", "intent": "按审查建议仅清理单个临时文件"},
+                }
+            ],
+        ),
+        AIMessage(content="已根据 AI 审查建议改用精确方案并执行成功。"),
+        # Turn 2: reviewer returns "confirm", then malformed JSON -> both coerced to deny + alternative (0 interrupts)
+        tool("bash", command="echo ambiguous_op"),
+        tool("bash", command="echo broken_review_op"),
+        AIMessage(content="两项受限命令均未产生人工弹窗，已安全收敛。"),
+        # Turn 3: sensitive .env write -> denied directly with alternative (0 reviewer calls, 0 interrupts), worker pivots to env.template
+        write(".env", "API_KEY=secret"),
+        write("env.template", "API_KEY=your_key_here\n"),
+        AIMessage(content="已按替代方案写入 env.template。"),
+        mode="ai_full",
+        reviewer_model=reviewer,
+    )
+    try:
+        # 1. Closed-loop reject -> alternative feedback -> worker adapts -> AI re-review allow -> execute
+        out1 = await rt.submit("清理临时构建产物")
+        assert out1.status == "allow"
+        assert out1.pending_interrupts == []
+        assert len(reviewer.calls) == 2
+
+        # Verify worker model's 2nd LLM invocation received both denial reason and Suggested alternative
+        second_call_msgs = rt.worker_model.calls[1]
+        denial_tool_msg = next(m for m in second_call_msgs if getattr(m, "tool_call_id", None) == "aif_1")
+        assert "Permission denied by Auto Review: 通配批量清理范围过大" in denial_tool_msg.content
+        assert "Suggested alternative: 请仅针对单个确认无用的临时检查产物执行精确清理" in denial_tool_msg.content
+
+        state1 = await rt.get_state_values()
+        outputs1 = {m.tool_call_id: m.content for m in state1["messages"] if getattr(m, "tool_call_id", None)}
+        assert "clean_only_single_tmp" in outputs1["aif_2"]
+
+        # 2. Fail-closed without human interrupt when reviewer outputs "confirm" or malformed JSON
+        out2 = await rt.submit("尝试存疑命令")
+        assert out2.status == "allow"
+        assert out2.pending_interrupts == []
+        assert len(reviewer.calls) == 4
+        state2 = await rt.get_state_values()
+        tool_msgs2 = [m.content for m in state2["messages"] if getattr(m, "tool_call_id", None)][-2:]
+        assert all("Permission denied by Auto Review:" in txt and "Suggested alternative:" in txt for txt in tool_msgs2)
+
+        # 3. Sensitive file (.env) denied without human interrupt or secret leakage, worker pivots to env.template
+        out3 = await rt.submit("生成环境变量模板")
+        assert out3.status == "allow"
+        assert out3.pending_interrupts == []
+        assert len(reviewer.calls) == 4  # Reviewer was NOT sent raw .env contents!
+        assert not (tmp_path / ".env").exists()
+        assert (tmp_path / "env.template").read_text(encoding="utf-8") == "API_KEY=your_key_here\n"
+    finally:
+        await rt.aclose()
+
+
+def test_web_ai_full_mode_stream_and_slash_command(tmp_path):
+    reviewer = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content=json.dumps(
+                    {
+                        "verdict": "deny",
+                        "reason": "禁止使用高风险宽泛命令。",
+                        "alternative": "改用只读 echo safe_alt 命令执行检查。",
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+            AIMessage(content='{"verdict": "allow", "reason": "替代方案安全可控，直接放行。"}'),
+        ]
+    )
+
+    def factory(cfg):
+        return AstraRuntime(
+            cfg,
+            worker_model=ScriptedChatModel(
+                responses=[
+                    tool("bash", command="echo risky_first_try"),
+                    tool("bash", command="echo safe_alt"),
+                    AIMessage(content="Web 闭环审批执行完成。"),
+                ]
+            ),
+            reviewer_model=reviewer,
+            shell_approval="always",
+        )
+
+    app = create_app(AstraConfig(workspace=tmp_path, api_key="test"), runtime_factory=factory)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42420)) as client:
+        api_base = "/api/v1"
+        tid = client.post(f"{api_base}/sessions", json={}).json()["thread_id"]
+
+        # Switch via slash command `/permissions mode ai_full`
+        cmd = client.post(f"{api_base}/chat", json={"thread_id": tid, "prompt": "/permissions mode ai_full"}).json()
+        assert cmd["outcome"]["status"] == "command"
+        assert cmd["session"]["permission_mode"] == "ai_full"
+        assert "AI Full" in cmd["outcome"]["reply_text"]
+
+        with client.stream("POST", f"{api_base}/chat/stream", json={"thread_id": tid, "prompt": "自动完成检查"}) as resp:
+            frames = [json.loads(line) for line in resp.iter_lines() if line]
+
+        kinds = [f["event"]["kind"] for f in frames if f["type"] == "activity"]
+        assert "review_reject" in kinds
+        assert "review_allow" in kinds
+        assert "tool_result" in kinds
+        assert "approval_wait" not in kinds
+        final = frames[-1]["data"]
+        assert final["session"]["status"] == "allow"
+        assert final["session"]["pending_approval"] is None
+        assert final["outcome"]["reply_text"] == "Web 闭环审批执行完成。"

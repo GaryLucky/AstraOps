@@ -6,7 +6,7 @@ export interface ModeOption {
   shortLabel: string
   title: string
   badge: string
-  badgeKind: 'low' | 'recommended' | 'ai'
+  badgeKind: 'low' | 'recommended' | 'ai' | 'autonomy'
   description: string
 }
 
@@ -33,7 +33,15 @@ export const PERMISSION_MODE_OPTIONS: readonly ModeOption[] = [
     title: 'Auto Review（自动审批模式）',
     badge: 'AI 审查',
     badgeKind: 'ai',
-    description: '将需要审批的操作交给独立的审查 Agent 判断。',
+    description: '将需要审批的操作交给独立的审查 Agent 判断，高风险或存疑项仍转交人工确认。',
+  },
+  {
+    value: 'ai_full',
+    shortLabel: 'AI Full · 全权 AI',
+    title: 'AI Full（全权 AI 审批模式）',
+    badge: 'AI 闭环',
+    badgeKind: 'autonomy',
+    description: '完全交由 AI 判断：安全命令直接执行，不可执行则自动拒绝并给出替代方案，供 Agent 修正后再交 AI 审批。',
   },
 ]
 </script>

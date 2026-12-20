@@ -25,6 +25,8 @@ from .schemas import (
 )
 from .service import ChatService
 from .stream import TurnStreamResponse
+from .weixin import PairRequest
+from .weixin_chat import ChatSwitch
 
 router = APIRouter(
     prefix="/api/v1", tags=["Sessions and chat"],
@@ -35,7 +37,7 @@ router = APIRouter(
 async def get_chat_service(request: Request) -> ChatService:
     service = request.app.state.chat
     if service is None:
-        raise APIError(503, "SETUP_REQUIRED", "请配置模型和 API Key，然后重启 Web 服务。")
+        raise APIError(503, "SETUP_REQUIRED", "请在「设置 → 模型与连接」配置模型和 API Key。")
     return service
 
 
@@ -105,6 +107,28 @@ async def permission_audit(thread_id: ThreadID, service: RuntimeService,
                            limit: Annotated[int, Query(ge=1, le=100)] = 50,
                            offset: Annotated[int, Query(ge=0)] = 0) -> dict:
     return {"events": service.runtime.permissions.history(thread_id, limit, offset)}
+
+
+@router.post("/weixin/pair")
+async def weixin_pair(body: PairRequest, service: RuntimeService) -> dict:
+    if body.action == "rebind" and service.weixin_chat.status()["enabled"]:
+        raise APIError(409, "WEIXIN_CHAT_ACTIVE", "请先关闭微信对话再重新扫码。")
+    result = await service.weixin.handle(body)
+    if result["status"] == "message":
+        service.weixin_chat.thread_id = ""
+    return result
+
+
+@router.get("/weixin/chat")
+async def weixin_chat_status(service: RuntimeService) -> dict:
+    return service.weixin_chat.status()
+
+
+@router.post("/weixin/chat")
+async def weixin_chat_switch(body: ChatSwitch, service: Service) -> dict:
+    if body.enabled and service.weixin.active:
+        raise APIError(409, "WEIXIN_PAIRING", "请等微信绑定完成后再开启对话。")
+    return await service.weixin_chat.configure(body.enabled)
 
 
 @router.get("/commands")

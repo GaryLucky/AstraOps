@@ -27,8 +27,13 @@ class PermissionJournal:
             CREATE TABLE IF NOT EXISTS session_modes (
               thread_id TEXT PRIMARY KEY, mode TEXT NOT NULL, updated REAL);
             CREATE TABLE IF NOT EXISTS reviews (
-              id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL);
+              id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, verdict TEXT NOT NULL,
+              reason TEXT NOT NULL, alternative TEXT NOT NULL DEFAULT '');
         """)
+        review_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(reviews)")}
+        if "alternative" not in review_cols:
+            with self.db:
+                self.db.execute("ALTER TABLE reviews ADD COLUMN alternative TEXT NOT NULL DEFAULT ''")
         with self.db:
             self.db.execute("""INSERT INTO audit(at,thread_id,actor,tool,request_id,event,task_id,version)
                 SELECT ?,thread_id,actor,tool,id,'expired',task_id,version FROM calls
@@ -96,19 +101,19 @@ class PermissionJournal:
                     (now, thread, "user", "mode", mode, f"mode_{mode}", None, 0),
                 )
 
-    def get_review(self, call: Call) -> tuple[str, str] | None:
+    def get_review(self, call: Call) -> tuple[str, str, str] | None:
         row = self.db.execute(
-            "SELECT verdict, reason FROM reviews WHERE id=? AND fingerprint=?",
+            "SELECT verdict, reason, alternative FROM reviews WHERE id=? AND fingerprint=?",
             (call.id, call.fingerprint),
         ).fetchone()
-        return (str(row["verdict"]), str(row["reason"])) if row else None
+        return (str(row["verdict"]), str(row["reason"]), str(row["alternative"] or "")) if row else None
 
-    def save_review(self, call: Call, verdict: str, reason: str) -> None:
+    def save_review(self, call: Call, verdict: str, reason: str, alternative: str = "") -> None:
         event_map = {"allow": "review_allowed", "deny": "review_denied", "confirm": "review_escalated"}
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO reviews(id, fingerprint, verdict, reason) VALUES (?,?,?,?)",
-                (call.id, call.fingerprint, verdict, reason[:300]),
+                "INSERT OR REPLACE INTO reviews(id, fingerprint, verdict, reason, alternative) VALUES (?,?,?,?,?)",
+                (call.id, call.fingerprint, verdict, reason[:300], (alternative or "")[:500]),
             )
         self.record(call.context, call.tool, call.id, event_map.get(verdict, "review_escalated"))
 

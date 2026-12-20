@@ -1,6 +1,6 @@
 """Build and manage the Web service's shared Agent runtime."""
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 
@@ -11,6 +11,7 @@ from backend.app.infra.locking import file_lock
 
 from ..modules.chat.service import ChatService
 from .config import load_runtime_config
+from .model_connections import ModelConnections
 
 
 def build_runtime(config: AstraConfig) -> AstraRuntime:
@@ -24,24 +25,31 @@ async def runtime_lifespan(
     config: AstraConfig | None,
     runtime_factory: Callable[[AstraConfig], AstraRuntime],
 ) -> AsyncIterator[None]:
-    settings = config if config is not None else load_runtime_config()
+    connections = ModelConnections(config or load_runtime_config(), include_environment=config is None)
+    settings = connections.startup_config()
+    app.state.connections = connections
     app.state.config = settings
     app.state.chat = None
-    if not settings.api_key:
-        yield
-        return
-    lock_path = settings.workspace / ".agent" / "session.lock"
-    with file_lock(lock_path, non_blocking=True):
-        runtime = runtime_factory(settings)
-        chat: ChatService | None = None
+    async with AsyncExitStack() as lifetime:
+        async def start_chat(cfg: AstraConfig, persist: Callable[[], None] | None = None) -> None:
+            async with AsyncExitStack() as startup:
+                lock = file_lock(cfg.workspace / ".agent" / "session.lock", non_blocking=True)
+                startup.enter_context(lock)
+                runtime = runtime_factory(cfg)
+                startup.push_async_callback(runtime.aclose)
+                chat = ChatService(runtime)
+                if persist:
+                    persist()
+                runtime.cron.start()
+                chat.start_event_loop()
+                startup.push_async_callback(chat.stop_event_loop)
+                lifetime.push_async_callback(startup.pop_all().aclose)
+                app.state.chat = chat
+
+        app.state.start_chat = start_chat
+        if settings.api_key:
+            await start_chat(settings)
         try:
-            runtime.cron.start()
-            chat = ChatService(runtime)
-            chat.start_event_loop()
-            app.state.chat = chat
             yield
         finally:
             app.state.chat = None
-            if chat is not None:
-                await chat.stop_event_loop()
-            await runtime.aclose()

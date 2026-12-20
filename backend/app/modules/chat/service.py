@@ -11,11 +11,14 @@ from langgraph.types import StateSnapshot
 
 from backend.app.agent.graphs.state import is_internal_message
 from backend.app.agent.host import AstraRuntime, TurnOutcome
+from backend.app.agent.engines.skills.catalog import format_skills
 from backend.app.agent.host.commands import CommandError, continuation_target, parse_command
 from backend.app.infra.text import extract_message_text, message_role
 
 from ...core.errors import APIError
 from .activity import read_activity
+from .weixin import WeixinBinding
+from .weixin_chat import WeixinChat
 from .commands import CommandLog, command_card, goal_panels
 from .schemas import Approval, Message, Outcome, Session, SessionSummary, TurnPlan, TurnResult
 
@@ -28,7 +31,9 @@ class ChatService:
     def __init__(self, runtime: AstraRuntime) -> None:
         self.runtime = runtime
         self.command_log = CommandLog(runtime.workspace)
+        self.weixin = WeixinBinding(runtime.workspace)
         self._operation = asyncio.Lock()
+        self.weixin_chat = WeixinChat(self, self._operation)
         self._worker_task: asyncio.Task[None] | None = None
         self._worker_running = False
         self._worker_paused = False
@@ -40,9 +45,11 @@ class ChatService:
         if self._worker_running:
             return
         self._worker_running = True
+        self.weixin_chat.start()
         self._worker_task = asyncio.get_running_loop().create_task(self._event_loop(poll_seconds))
 
     async def stop_event_loop(self) -> None:
+        await self.weixin_chat.stop()
         self._worker_running = False
         task, self._worker_task = self._worker_task, None
         if task is not None:
@@ -276,6 +283,7 @@ class ChatService:
             command, prompt, session, turns=state.get("turn_count", 0), cleared=bool(state.get("goal_active")),
             model_id=self.runtime.config.model_id,
             permissions=self.runtime.permissions,
+            skills=self.runtime.skills,
             session_titles=self.runtime.session_titles,
             list_sessions=self.sessions, get_graph=self.runtime.graph.get_graph,
         )
@@ -289,7 +297,8 @@ class ChatService:
         await asyncio.to_thread(self.command_log.append, thread_id, ids[-1] if ids else None, card)
         session.commands = await asyncio.to_thread(self.command_log.read, thread_id, ids[-100:])
         return TurnResult(session=session, outcome=Outcome(
-            status="command", reply_text=card.mermaid or card.summary, tokens=session.tokens, turns=0,
+            status="command", reply_text=format_skills(card.skills) if card.name == "skill" else card.mermaid or card.summary,
+            tokens=session.tokens, turns=0,
         ))
 
     async def approve(self, thread_id: str, interrupt_id: str, approved: bool, scope: str = "once") -> TurnResult:

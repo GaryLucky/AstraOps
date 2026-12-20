@@ -4,7 +4,16 @@ from __future__ import annotations
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models.chat_models import BaseChatModel
 
+from backend.app.core.environment import infer_provider
 from backend.app.infra.llm import AnthropicMessagesChatModel
+
+
+def connection_base_url(provider: str, url: str) -> str:
+    """Normalize pasted API endpoints to the base expected by each SDK."""
+    url = url.strip().rstrip("/")
+    if provider in {"anthropic", "claude"}:
+        return url.removesuffix("/v1/messages").removesuffix("/v1")
+    return url.removesuffix("/chat/completions")
 
 
 def build_chat_model(
@@ -14,6 +23,7 @@ def build_chat_model(
     api_key: str | None = None,
     base_url: str | None = None,
     max_tokens: int = 8000,
+    auth_mode: str = "api_key",
 ) -> BaseChatModel:
     """Create a LangChain BaseChatModel supporting OpenAI, DeepSeek, Anthropic, etc."""
     effective_provider = provider
@@ -22,31 +32,23 @@ def build_chat_model(
         effective_provider, effective_model = model_spec.split(":", 1)
 
     if not effective_provider:
-        lower = effective_model.lower()
-        if lower.startswith(("gpt-", "o1-", "o3-", "o4-")):
-            effective_provider = "openai"
-        elif "deepseek" in lower:
-            effective_provider = "deepseek"
-        else:
-            effective_provider = "anthropic"
+        effective_provider = infer_provider(effective_model)
 
-    if effective_provider == "anthropic":
-        try:
-            import langchain_anthropic  # noqa: F401
+    if base_url:
+        base_url = connection_base_url(effective_provider, base_url)
+    if effective_provider in {"anthropic", "claude"}:
+        return AnthropicMessagesChatModel(
+            model_name=effective_model, api_key=api_key, base_url=base_url,
+            max_tokens=max_tokens, auth_mode=auth_mode,
+        )
 
-            kwargs: dict[str, object] = {"max_tokens": max_tokens}
-            if api_key:
-                kwargs["api_key"] = api_key
-            if base_url:
-                kwargs["base_url"] = base_url
-            return init_chat_model(effective_model, model_provider="anthropic", **kwargs)
-        except ImportError:
-            return AnthropicMessagesChatModel(
-                model_name=effective_model,
-                api_key=api_key,
-                base_url=base_url,
-                max_tokens=max_tokens,
-            )
+    if effective_provider == "openai":
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=effective_model, api_key=api_key, base_url=base_url,
+            max_tokens=max_tokens, use_responses_api=False,
+        )
 
     if effective_provider == "deepseek":
         try:

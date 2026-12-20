@@ -6,7 +6,7 @@ from backend.app.infra.storage import safe_workspace_path
 WRITES = {"write_file", "edit_file"}
 FILES = WRITES | {"read_file"}
 READ_ONLY = {"read_file", "glob"}
-SKILL_TOOLS = {"save_skill"}
+SKILL_TOOLS = {"save_skill", "delete_skill", "set_skill_enabled"}
 STATE_MUTATING_TOOLS = {
     "create_task", "update_task", "claim_task", "complete_task", "schedule_cron", "cancel_cron",
 }

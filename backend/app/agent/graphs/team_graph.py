@@ -182,7 +182,7 @@ class TeamEngine:
                     scope = "review"
                 elif review_res.verdict == "deny":
                     broker.reject(call)
-                    return f"Permission denied by Auto Review: {review_res.reason}"
+                    return review_res.format_denial()
                 else:
                     effective_action = "confirm"
                     review_note = review_res.reason
@@ -321,6 +321,13 @@ class TeamEngine:
                                 "\n\nAvailable skills (source in brackets; call load_skill to read full instructions):\n"
                                 f"{self.skill_engine.format_catalog()}"
                             )
+                        mode_note = ""
+                        if self.permissions.get_mode(worker.thread_id) == "ai_full":
+                            mode_note = (
+                                " Active permission mode is AI Full: controlled commands/tools are judged directly "
+                                "by an independent AI Reviewer. If a call is denied with a 'Suggested alternative', "
+                                "adjust your plan using that safer alternative and submit the revised tool call for AI re-review."
+                            )
                         graph = create_agent(
                             model=self.model,
                             tools=self._build_teammate_tools(worker),
@@ -328,7 +335,7 @@ class TeamEngine:
                                 f"You are teammate '{name}' collaborating with 'lead'. "
                                 "If a plan is required, submit it and wait before writing, using shell or completing. "
                                 "Use your workspace or worktree for assigned tasks and send findings to lead."
-                                f"{skills_note}"
+                                f"{mode_note}{skills_note}"
                             ),
                         )
                         result = await graph.ainvoke({"messages": history}, config={"recursion_limit": 24})

@@ -239,9 +239,10 @@ class CallChainTracer:
             tool = p.get("tool", "")
             badge_color = C_OK if action == "allow" else (C_WARN if action == "confirm" else C_ERR)
             reason = f" {C_MUTED}— {p.get('reason')}{C_RESET}" if p.get("reason") else ""
+            alt = f" {C_LLM}[alt: {_short(p['alternative'], 80)}]{C_RESET}" if p.get("alternative") else ""
             return (
                 f"{C_TREE}│  └─{C_RESET} {C_LLM}[auto_review]{C_RESET} "
-                f"{C_WHITE}{tool}{C_RESET} ▸ {badge_color}{C_BOLD}{action.upper()}{C_RESET}{reason}"
+                f"{C_WHITE}{tool}{C_RESET} ▸ {badge_color}{C_BOLD}{action.upper()}{C_RESET}{reason}{alt}"
             )
 
         if t == "tool.start":

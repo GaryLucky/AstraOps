@@ -17,12 +17,13 @@ class CommandSpec:
 
 COMMANDS = (
     CommandSpec("goal", "查看目标、设置完成条件或清除目标", "[完成条件 | clear]"),
-    CommandSpec("permissions", "查看审批与授权、切换权限模式或撤销授权", "[mode [read_only|auto|auto_review] | revoke 授权ID]"),
+    CommandSpec("permissions", "查看审批与授权、切换权限模式或撤销授权", "[mode [read_only|auto|auto_review|ai_full] | revoke 授权ID]"),
     CommandSpec("status", "查看会话状态、轮次和用量"),
     CommandSpec("continue", "继续当前目标或上一次请求"),
     CommandSpec("trace", "查看调用记录或切换调用过程显示", "[on | off]"),
     CommandSpec("history", "查看最近的消息，默认 10 条", "[1–100]"),
     CommandSpec("sessions", "列出保存的会话", aliases=("threads",)),
+    CommandSpec("skill", "查看技能列表、来源和启用状态"),
     CommandSpec("new", "创建并打开新会话", "[会话 ID]"),
     CommandSpec("use", "打开已有会话", "<会话 ID>", ("resume",)),
     CommandSpec("rename", "重命名当前会话", "<新名称>"),
@@ -31,7 +32,8 @@ COMMANDS = (
     CommandSpec("help", "查看命令和用法"),
     CommandSpec("exit", "退出交互终端", cli_only=True),
 )
-WEB_COMMANDS = tuple(spec for spec in COMMANDS if not spec.cli_only)
+_WEIXIN = CommandSpec("weixin", "绑定个人微信，开启 Agent 对话或接收告警", aliases=("wechat",))
+WEB_COMMANDS = tuple(spec for spec in COMMANDS if not spec.cli_only) + (_WEIXIN,)
 _BY_NAME = {key: spec for spec in COMMANDS for key in (spec.name, *spec.aliases)}
 
 
@@ -55,11 +57,18 @@ class Command:
 
 def parse_command(prompt: str, *, web: bool = False) -> Command | None:
     text = prompt.strip()
+    if web and re.fullmatch(
+        r"(?:请)?(?:帮我)?(?:(?:绑定|连接|接入)(?:个人)?微信(?:机器人)?|"
+        r"(?:生成|显示|获取)(?:个人)?微信(?:机器人)?(?:绑定)?二维码)[。！!]?", text,
+    ):
+        return Command("weixin", "")
     if not text.startswith("/"):
         return None
     head, *rest = text.split(maxsplit=1)
     arg = rest[0] if rest else ""
     spec = _BY_NAME.get(head[1:].lower())
+    if web and head[1:].lower() in (_WEIXIN.name, *_WEIXIN.aliases):
+        spec = _WEIXIN
     if not spec:
         raise CommandError("未知命令，请输入 /help 查看可用命令。")
     if web and spec.cli_only:
@@ -75,7 +84,7 @@ def parse_command(prompt: str, *, web: bool = False) -> Command | None:
         arg = arg.lower()
     if (not spec.usage and arg
             or name == "permissions" and arg and not re.fullmatch(
-                r"revoke [0-9a-f]{32}|mode(?:\s+(?:read_only|readonly|read-only|ro|auto|default|auto_review|autoreview|auto-review|review))?",
+                r"revoke [0-9a-f]{32}|mode(?:\s+(?:read_only|readonly|read-only|ro|auto|default|auto_review|autoreview|auto-review|review|ai_full|aifull|ai-full|full_ai|full-ai|ai_autonomous|ai_decide|ai))?",
                 arg.strip().lower(),
             )
             or name in {"use", "rename"} and not arg

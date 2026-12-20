@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import type { SkillDetail, SkillListing, SkillSource } from './api'
+import type { SkillDetail, SkillListing, SkillSummary } from './api'
 import { renderMarkdown } from './markdown'
-import { SKILL_NAME_PATTERN, SKILL_SOURCE_LABELS, useSkills } from './useSkills'
+import ModelSettings from './ModelSettings.vue'
+import { SKILL_NAME_PATTERN, SKILL_SOURCE_LABELS, skillStatus, useSkills } from './useSkills'
 
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{ initialSkill?: SkillSummary; setup?: boolean }>()
+const emit = defineEmits<{ close: []; modelSaved: [] }>()
+const tab = ref<'skills' | 'model'>(props.setup ? 'model' : 'skills')
 const dialog = ref<HTMLDialogElement>()
 let selectionVersion = 0
 
 const {
   roots,
+  skills,
   loading,
   detailLoading,
   saving,
@@ -22,6 +26,7 @@ const {
   loadCatalog,
   fetchDetail,
   save,
+  toggle,
   remove,
   copy,
 } = useSkills()
@@ -29,6 +34,12 @@ const {
 type EditorMode = 'idle' | 'view' | 'edit' | 'create'
 const mode = ref<EditorMode>('idle')
 const selected = ref<SkillDetail | null>(null)
+const currentListing = computed(() => skills.value.find(isSelected))
+const groups = computed(() => [
+  { source: 'builtin', items: builtinSkills.value, scope: '只读' },
+  { source: 'workspace', items: workspaceSkills.value, scope: '当前工作区' },
+  { source: 'global', items: globalSkills.value, scope: '全部工作区' },
+] as const)
 const formSource = ref<'workspace' | 'global'>('workspace')
 const formName = ref('')
 const formDescription = ref('')
@@ -87,7 +98,7 @@ function resetTransientConfirms() {
   confirmCopyOverwrite.value = null
 }
 
-async function openSkill(item: SkillListing) {
+async function openSkill(item: SkillSummary) {
   const version = ++selectionVersion
   resetTransientConfirms()
   feedback.value = null
@@ -160,7 +171,8 @@ async function handleCopy(toSource: 'workspace' | 'global', overwrite = false) {
 onMounted(async () => {
   dialog.value?.showModal()
   await loadCatalog()
-  const first = workspaceSkills.value[0] ?? globalSkills.value[0] ?? builtinSkills.value[0]
+  if (selectionVersion) return
+  const first = props.initialSkill ?? workspaceSkills.value[0] ?? globalSkills.value[0] ?? builtinSkills.value[0]
   if (first) {
     await openSkill(first)
   }
@@ -183,25 +195,25 @@ function isSelected(item: SkillListing): boolean {
           <span aria-hidden="true">⚙</span>
           <strong id="settings-title">AstraOps 设置</strong>
         </div>
-        <button class="settings-tab active" type="button">
+        <button class="settings-tab" :class="{ active: tab === 'skills' }" type="button" @click="tab = 'skills'">
           <span>✦ Skills 技能库</span>
           <small class="settings-count">{{ effectiveCount }}</small>
+        </button>
+        <button class="settings-tab" :class="{ active: tab === 'model' }" type="button" @click="tab = 'model'">
+          <span>模型与连接</span>
         </button>
         <button class="settings-tab" type="button" disabled title="即将推出">
           <span>通用偏好</span>
           <small>即将推出</small>
         </button>
-        <button class="settings-tab" type="button" disabled title="即将推出">
-          <span>模型与连接</span>
-          <small>即将推出</small>
-        </button>
       </aside>
 
-      <div class="settings-content">
+      <ModelSettings v-show="tab === 'model'" @close="emit('close')" @saved="emit('modelSaved')" />
+      <div v-show="tab === 'skills'" class="settings-content">
         <header class="settings-header">
           <div>
             <h2>三层 Skills 配置中心</h2>
-            <p>内置 Skill 必定加载且名称受保留保护；同名自定义 Skill 按 <strong>工作区 &gt; 全局</strong> 优先合并，保存后下一轮立即生效。</p>
+            <p>内置技能按工作区启停。自定义技能同名时，优先使用已启用的工作区版本。</p>
           </div>
           <div class="settings-header-actions">
             <button class="icon-button" type="button" :disabled="loading || saving" @click="loadCatalog">↻ 刷新</button>
@@ -221,75 +233,24 @@ function isSelected(item: SkillListing): boolean {
 
         <div class="skills-workspace">
           <div class="skills-list-pane" aria-label="已安装 Skills 列表">
-            <section class="skill-group">
+            <section v-for="group in groups" :key="group.source" class="skill-group">
               <header>
-                <strong>内置 Skills</strong>
-                <span class="skill-tier-tag tier-builtin">必载 · 只读 ({{ builtinSkills.length }})</span>
-              </header>
-              <p v-if="!builtinSkills.length" class="skill-empty">未检测到内置 Skills</p>
-              <button
-                v-for="item in builtinSkills"
-                :key="'builtin:' + item.name"
-                class="skill-row"
-                :class="{ active: isSelected(item) }"
-                type="button"
-                @click="openSkill(item)"
-              >
-                <div class="skill-row-top">
-                  <strong>{{ item.name }}</strong>
-                  <span class="skill-state-badge active">必载生效</span>
-                </div>
-                <p>{{ item.description }}</p>
-              </button>
-            </section>
-
-            <section class="skill-group">
-              <header>
-                <strong>工作区 Skills</strong>
+                <strong>{{ SKILL_SOURCE_LABELS[group.source] }} Skills</strong>
                 <div class="skill-group-actions">
-                  <span class="skill-tier-tag tier-workspace">当前工作区 ({{ workspaceSkills.length }})</span>
-                  <button class="skill-mini-add" type="button" title="新建工作区 Skill" @click="startCreate('workspace')">＋</button>
+                  <span class="skill-tier-tag" :class="'tier-' + group.source">{{ group.scope }} ({{ group.items.length }})</span>
+                  <button v-if="group.source !== 'builtin'" class="skill-mini-add" type="button"
+                    :title="'新建' + SKILL_SOURCE_LABELS[group.source] + ' Skill'" :disabled="saving"
+                    @click="startCreate(group.source)">＋</button>
                 </div>
               </header>
-              <p v-if="!workspaceSkills.length" class="skill-empty">暂无工作区自定义 Skill（Agent 在默认模式下也可自主沉淀到此目录）</p>
-              <button
-                v-for="item in workspaceSkills"
-                :key="'workspace:' + item.name"
-                class="skill-row"
-                :class="{ active: isSelected(item) }"
-                type="button"
-                @click="openSkill(item)"
-              >
+              <p v-if="!group.items.length" class="skill-empty">暂无{{ SKILL_SOURCE_LABELS[group.source] }}技能</p>
+              <button v-for="item in group.items" :key="item.name" class="skill-row"
+                :class="{ active: isSelected(item) }" type="button" :disabled="saving" @click="openSkill(item)">
                 <div class="skill-row-top">
                   <strong>{{ item.name }}</strong>
-                  <span v-if="item.effective" class="skill-state-badge active">生效中</span>
-                  <span v-else class="skill-state-badge shadowed">被{{ SKILL_SOURCE_LABELS[item.shadowed_by || 'builtin'] }}覆盖</span>
-                </div>
-                <p>{{ item.description }}</p>
-              </button>
-            </section>
-
-            <section class="skill-group">
-              <header>
-                <strong>外部全局 Skills</strong>
-                <div class="skill-group-actions">
-                  <span class="skill-tier-tag tier-global">所有 Agent 通用 ({{ globalSkills.length }})</span>
-                  <button class="skill-mini-add" type="button" title="新建全局 Skill" @click="startCreate('global')">＋</button>
-                </div>
-              </header>
-              <p v-if="!globalSkills.length" class="skill-empty">暂无外部全局 Skill（可在此创建，或从工作区提升为全局）</p>
-              <button
-                v-for="item in globalSkills"
-                :key="'global:' + item.name"
-                class="skill-row"
-                :class="{ active: isSelected(item) }"
-                type="button"
-                @click="openSkill(item)"
-              >
-                <div class="skill-row-top">
-                  <strong>{{ item.name }}</strong>
-                  <span v-if="item.effective" class="skill-state-badge active">生效中</span>
-                  <span v-else class="skill-state-badge shadowed">被{{ SKILL_SOURCE_LABELS[item.shadowed_by || 'workspace'] }}覆盖</span>
+                  <span class="skill-state-badge" :class="{ active: item.effective, shadowed: item.enabled && !item.effective }">
+                    {{ skillStatus(item) }}
+                  </span>
                 </div>
                 <p>{{ item.description }}</p>
               </button>
@@ -297,6 +258,14 @@ function isSelected(item: SkillListing): boolean {
           </div>
 
           <div class="skills-detail-pane">
+            <div v-if="currentListing && !detailLoading" class="skill-enable-row">
+              <span>{{ skillStatus(currentListing) }} · {{ currentListing.source === 'global' ? '影响全部工作区' : '仅当前工作区' }}</span>
+              <button type="button" role="switch" class="skill-switch" :aria-checked="currentListing.enabled"
+                :aria-label="'启用 ' + currentListing.name" :disabled="loading || saving"
+                @click="resetTransientConfirms(); toggle(currentListing)">
+                <span aria-hidden="true"></span>{{ currentListing.enabled ? '已启用' : '已停用' }}
+              </button>
+            </div>
             <div v-if="detailLoading" class="skill-placeholder">正在读取 Skill 内容…</div>
 
             <div v-else-if="mode === 'idle'" class="skill-placeholder">
@@ -361,8 +330,11 @@ function isSelected(item: SkillListing): boolean {
                 </div>
               </div>
 
-              <div v-if="mode === 'edit' && selected && !selected.effective" class="skills-shadow-warning">
-                此 Skill 当前未生效：存在更高优先级的 <strong>{{ SKILL_SOURCE_LABELS[selected.shadowed_by || 'builtin'] }}</strong> 同名 Skill。
+              <div v-if="confirmDelete" class="skills-shadow-warning">
+                确认后将删除{{ SKILL_SOURCE_LABELS[formSource] }}技能「{{ selected?.name }}」及其目录内的脚本和附件。
+              </div>
+              <div v-if="currentListing?.enabled && currentListing.shadowed_by" class="skills-shadow-warning">
+                同名的<strong>{{ SKILL_SOURCE_LABELS[currentListing.shadowed_by] }}</strong>技能优先，当前版本未生效。
               </div>
 
               <div class="skill-form-grid">

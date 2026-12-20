@@ -98,9 +98,9 @@ async def async_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-stream", action="store_true", help="Disable real-time token streaming")
     parser.add_argument(
         "--permission-mode",
-        choices=("read_only", "auto", "auto_review"),
+        choices=("read_only", "auto", "auto_review", "ai_full"),
         default=None,
-        help="Initial permission mode for the active session (read_only, auto, auto_review)",
+        help="Initial permission mode for the active session (read_only, auto, auto_review, ai_full)",
     )
     args = parser.parse_args(argv)
 

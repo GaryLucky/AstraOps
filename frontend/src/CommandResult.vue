@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import type { CommandCard, CommandSpec } from './api'
+import type { CommandCard, CommandSpec, SkillSummary } from './api'
+import { SKILL_SOURCE_LABELS, skillStatus } from './useSkills'
 import ChatMessage from './ChatMessage.vue'
+import WeixinPair from './WeixinPair.vue'
 import GoalCard from './GoalCard.vue'
 import MermaidGraph from './MermaidGraph.vue'
 import TurnActivity from './TurnActivity.vue'
 import { statuses } from './useStudio'
 
-defineProps<{ card: CommandCard; commands: CommandSpec[]; busy: boolean }>()
-defineEmits<{ fill: [text: string]; run: [text: string]; open: [threadId: string] }>()
+defineProps<{ card: CommandCard; commands: CommandSpec[]; busy: boolean; liveWeixin: boolean }>()
+defineEmits<{ fill: [text: string]; run: [text: string]; open: [threadId: string]; manageSkill: [item: SkillSummary] }>()
 </script>
 
 <template>
@@ -38,6 +40,27 @@ defineEmits<{ fill: [text: string]; run: [text: string]; open: [threadId: string
         <span>{{ spec.description }}</span>
       </button>
     </div>
+    <template v-if="card.name === 'weixin'">
+      <WeixinPair v-if="liveWeixin" @open="$emit('open', $event)" />
+      <div v-else class="command-actions">
+        <button type="button" :disabled="busy" @click="$emit('run', '/weixin')">打开微信绑定</button>
+      </div>
+    </template>
+    <template v-if="card.name === 'skill'">
+      <div v-if="card.skills.length" class="command-list skill-command">
+        <button v-for="item in card.skills" :key="item.source + ':' + item.name" type="button"
+          title="打开技能设置" @click="$emit('manageSkill', item)">
+          <span><strong>{{ item.name }}</strong> · {{ SKILL_SOURCE_LABELS[item.source] }}</span>
+          <span class="skill-state-badge" :class="{ active: item.effective, shadowed: item.enabled && !item.effective }">
+            {{ skillStatus(item) }}
+          </span>
+          <span class="skill-description">{{ item.description }}</span>
+        </button>
+      </div>
+      <div class="command-actions">
+        <button type="button" :disabled="busy" @click="$emit('run', '/skill')">重新查看列表</button>
+      </div>
+    </template>
     <div v-if="card.sessions.length" class="command-list">
       <button v-for="session in card.sessions" :key="session.thread_id" type="button" :disabled="busy"
         @click="$emit('open', session.thread_id)">

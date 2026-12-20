@@ -253,7 +253,9 @@ def build_main_agent_graph(
             updates["messages"] = ReplaceMessages(compacted)
         return updates
 
-    async def _build_system_prompt(state: AgentState, messages: list[BaseMessage]) -> SystemMessage:
+    async def _build_system_prompt(
+        state: AgentState, messages: list[BaseMessage], cur_mode: str = "auto"
+    ) -> SystemMessage:
         mem_index = memory_engine.read_index()
         recalled = await memory_engine.recall_context(messages)
         skills_cat = skill_engine.format_catalog()
@@ -269,14 +271,26 @@ def build_main_agent_graph(
             "When calling any approval-gated tool that includes an 'intent' parameter, "
             "write one concise sentence in the user's language explaining WHY you need "
             "this operation and WHAT effect it will have (do not merely repeat the raw command).",
+        ]
+        if cur_mode == "ai_full":
+            sections.append(
+                "Active permission mode: AI Full (autonomous AI approval without human confirmation popups). "
+                "Every controlled command or tool call is judged directly by an independent AI Review Agent: "
+                "safe operations execute immediately; unsafe or overly broad operations are denied with a reason "
+                "and a 'Suggested alternative'. Whenever a tool call is denied by Auto Review, immediately adapt "
+                "your approach using the suggested alternative (or safer scoped workspace tools) and submit the "
+                "revised tool/command so AI Review can re-evaluate it. Stop retrying only if the user's request "
+                "inherently requires an unsafe forbidden action, and explain why."
+            )
+        sections.extend([
             (
                 "Available skills (source in brackets; call load_skill to read full instructions). "
-                "Built-in skills are always available. You may create reusable skills with save_skill "
+                "Use only currently listed skills. You may create reusable skills with save_skill "
                 "(scope='workspace' by default; scope='global' requires user approval) when you establish "
                 f"a repeatable workflow worth preserving:\n{skills_cat}"
             ),
             f"Connected MCP servers: {connected_mcps}",
-        ]
+        ])
         if mem_index:
             sections.append(f"Memory catalog:\n{mem_index}")
         if recalled:
@@ -342,7 +356,7 @@ def build_main_agent_graph(
             except TypeError:
                 return bool(requires_intent_fn(tool_name))
 
-        sys_msg = await _build_system_prompt(state, msgs)
+        sys_msg = await _build_system_prompt(state, msgs, cur_mode=cur_mode)
         bound_tools = _prepare_bound_tools(tools_list, _needs_intent) if tools_list else []
         model_with_tools = worker_model.bind_tools(bound_tools) if bound_tools else worker_model
         if astra_cfg.max_retries > 1:
@@ -482,12 +496,15 @@ def build_main_agent_graph(
             if effective_action == "review" and row["fingerprint"] == call.fingerprint and call.action != "deny":
                 review_res = await permissions.review(call, args, intent, active_request=active_req)
                 await bus.events.apublish("policy.reviewed", {
-                    "tool": name, "action": review_res.verdict, "reason": review_res.reason,
+                    "tool": name,
+                    "action": review_res.verdict,
+                    "reason": review_res.reason,
+                    **({"alternative": review_res.alternative} if review_res.alternative else {}),
                 }, source="permission_gate")
                 if review_res.verdict == "allow":
                     scope = "review"
                 elif review_res.verdict == "deny":
-                    denied[tc_id] = f"Permission denied by Auto Review: {review_res.reason}"
+                    denied[tc_id] = review_res.format_denial()
                     permissions.reject(call)
                     continue
                 else:

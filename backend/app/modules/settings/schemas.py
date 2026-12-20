@@ -27,6 +27,7 @@ class SkillListingItem(BaseModel):
     source: SkillSource
     path: str
     editable: bool
+    enabled: bool
     effective: bool
     shadowed_by: SkillSource | None = None
 
@@ -38,6 +39,7 @@ class SkillListingItem(BaseModel):
             source=item.source,
             path=str(item.path),
             editable=item.editable,
+            enabled=item.enabled,
             effective=item.effective,
             shadowed_by=item.shadowed_by,
         )
@@ -55,6 +57,7 @@ class SkillDetailResponse(SkillListingItem):
             source=rec.source,
             path=str(rec.path),
             editable=listing.editable,
+            enabled=listing.enabled,
             effective=listing.effective,
             shadowed_by=listing.shadowed_by,
         )
@@ -75,6 +78,14 @@ class DeleteSkillRequest(BaseModel):
 
     source: str
     name: str
+
+
+class SetSkillEnabledRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: SkillSource
+    name: str
+    enabled: StrictBool
 
 
 class CopySkillRequest(BaseModel):

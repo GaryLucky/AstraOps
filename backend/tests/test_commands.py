@@ -76,6 +76,30 @@ def test_navigation_catalog_and_command_snapshots(tmp_path):
         assert [r["card"]["prompt"] for r in second["commands"]] == ["/new second", "/use second"]
 
 
+def test_skill_snapshots_are_model_free_and_match_cli(tmp_path):
+    with client_for(tmp_path) as client:
+        runtime = client.app.state.chat.runtime
+        assert "skill" in {s["name"] for s in client.get("/api/v1/commands").json()}
+        send(client, "/new first")
+        assert send(client, "/skill")["commands"][-1]["card"]["skills"] == []
+        runtime.skills.save("workspace", "check", "inspect", "private procedure")
+        runtime.skills.set_enabled("workspace", "check", False)
+        reply = client.portal.call(runtime.submit, "/skill").reply_text
+        event, = stream(client, "/skill")
+        assert event["data"]["outcome"]["reply_text"] == reply
+        assert "check" in reply and "已停用" in reply
+        entry, = event["data"]["session"]["commands"][-1]["card"]["skills"]
+        assert not entry["enabled"] and not entry["effective"]
+        assert "path" not in entry and "body" not in entry
+        runtime.skills.set_enabled("workspace", "check", True)
+        snapshot = send(client, "/skill")
+        assert snapshot["commands"][-1]["card"]["skills"][0]["effective"]
+        assert snapshot["messages"] == [] and not runtime.worker_model.calls
+    with client_for(tmp_path) as client:
+        restored = client.get("/api/v1/sessions/detail", params={"thread_id": "first"}).json()
+        assert restored["commands"] == snapshot["commands"]
+
+
 def test_graph_returns_the_same_mermaid_source_as_cli(tmp_path):
     with client_for(tmp_path) as client:
         send(client, "/new first")
@@ -210,3 +234,260 @@ async def test_cli_help_and_invalid_commands(tmp_path):
         assert not runtime.worker_model.calls
     finally:
         await runtime.aclose()
+
+
+def test_weixin_chat_pairing_is_transient_and_workspace_scoped(tmp_path, monkeypatch):
+    import base64
+    from backend.app.modules.chat.weixin import bridge
+
+    pytest.importorskip("qrcode")
+    monkeypatch.setenv("ASTRAOPS_WEB_WORKSPACE", str(tmp_path / "unrelated"))
+    replies = iter([
+        {"qrcode": "private-key", "qrcode_img_content": "https://weixin.qq.com/pair"},
+        {"status": "scaned"},
+        {"status": "need_verifycode"},
+        {"status": "confirmed", "bot_token": "private-token", "ilink_user_id": "private-owner"},
+        {"msgs": [{"from_user_id": "private-owner", "message_type": 1,
+                   "group_id": "group", "context_token": "wrong"}]},
+        {"msgs": [{"from_user_id": "private-owner", "message_type": 1, "context_token": "private-context"}]},
+        {"qrcode": "second", "qrcode_img_content": "https://weixin.qq.com/new"},
+        {"status": "expired"},
+    ])
+    endpoints = []
+
+    def mock_request(origin, endpoint, *args, **kwargs):
+        endpoints.append(endpoint)
+        return next(replies)
+
+    monkeypatch.setattr(bridge, "request", mock_request)
+    with client_for(tmp_path) as client:
+        def pair(action, **kwargs):
+            response = client.post("/api/v1/weixin/pair", json={"action": action, **kwargs})
+            assert response.status_code == 200, response.text
+            assert response.headers["cache-control"] == "no-store"
+            assert "private-" not in response.text
+            return response.json()
+
+        send(client, "/new first", None)
+        assert any(r["name"] == "weixin" for r in client.get("/api/v1/commands").json())
+        for text in ("/weixin", "/wechat", "绑定微信机器人", "帮我生成微信机器人二维码"):
+            session = stream(client, text)[-1]["data"]["session"]
+            assert session["commands"][-1]["card"]["name"] == "weixin"
+        assert not client.app.state.chat.runtime.worker_model.calls
+        assert not endpoints
+        opened = pair("open")
+        assert opened["status"] == "waiting"
+        assert b"<svg" in base64.b64decode(opened["image"].split(",")[1])
+        attempt = opened["attempt"]
+        assert pair("poll", attempt="wrong")["status"] == "expired"
+        assert pair("poll", attempt=attempt)["status"] == "scanned"
+        assert pair("poll", attempt=attempt)["status"] == "verify"
+        assert pair("poll", attempt=attempt, code="012345")["status"] == "message"
+        assert "verify_code=012345" in endpoints[-1]
+        assert pair("poll", attempt=attempt)["status"] == "message"
+        assert "context" not in bridge.load_state(tmp_path)
+        resumed = pair("open")
+        assert resumed["status"] == "message"
+        assert pair("poll", attempt=attempt)["status"] == "expired"
+        assert pair("poll", attempt=resumed["attempt"]) == {"status": "ready"}
+        assert bridge.load_state(tmp_path)["context"] == "private-context"
+        assert pair("open") == {"status": "ready"}
+        assert pair("poll", attempt=pair("rebind")["attempt"]) == {"status": "expired"}
+        assert pair("open") == {"status": "ready"}
+        restored = client.get("/api/v1/sessions/detail", params={"thread_id": "first"}).text
+        for secret in ("private-", "data:image", attempt, "012345"):
+            assert secret not in restored
+
+
+async def test_weixin_cancel_discards_late_confirmation(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from backend.app.modules.chat.weixin import PairRequest, WeixinBinding, bridge
+
+    pytest.importorskip("qrcode")
+    started, release = threading.Event(), threading.Event()
+
+    def request(origin, endpoint, *args, **kwargs):
+        if endpoint.startswith("get_bot_qrcode"):
+            return {"qrcode": "key", "qrcode_img_content": "https://weixin.qq.com/pair"}
+        started.set()
+        assert release.wait(5)
+        return {"status": "confirmed", "bot_token": "secret", "ilink_user_id": "owner"}
+
+    monkeypatch.setattr(bridge, "request", request)
+    binding = WeixinBinding(tmp_path)
+    attempt = (await binding.handle(PairRequest(action="open")))["attempt"]
+    poll = asyncio.create_task(binding.handle(PairRequest(action="poll", attempt=attempt)))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        await binding.handle(PairRequest(action="cancel", attempt=attempt))
+    finally:
+        release.set()
+    assert await poll == {"status": "expired"}
+    assert not bridge.state_path(tmp_path).exists()
+
+
+def test_weixin_conversation_and_approval(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Event
+    import time
+    from backend.app.modules.chat.weixin import bridge
+
+    state = {"owner": "owner", "token": "secret", "context": "old", "cursor": "start",
+             "base_url": bridge.ORIGIN}
+    bridge.save_state(state, tmp_path)
+    replies = []
+    done, waiting, restarted = Event(), Event(), Event()
+
+    async def updates(client, current):
+        if current["cursor"] == "end":
+            restarted.set()
+            await asyncio.Event().wait()
+        def message(index, text, **fields):
+            return {"message_id": index, "message_type": 1, "from_user_id": "owner",
+                    "create_time_ms": int(time.time() * 1000), "context_token": f"context-{index}",
+                    "item_list": [{"type": 1, "text_item": {"text": text}}], **fields}
+        return {"get_updates_buf": "end", "msgs": [
+            message(0, "old", create_time_ms=1), message(1, "other", from_user_id="other"),
+            message(2, "group", group_id="group"), message(3, "self", message_type=2),
+            message(4, "hello"), message(4, "hello"), message(5, "follow up"),
+            message(6, "/permissions mode auto"), message(7, "run a tool"),
+        ]}
+
+    def send_reply(origin, endpoint, body, token):
+        assert endpoint == "sendmessage" and token == "secret"
+        msg = body["msg"]
+        assert msg["to_user_id"] == "owner"
+        replies.append((msg["context_token"], msg["item_list"][0]["text_item"]["text"]))
+        if len(replies) == 4:
+            waiting.set()
+        if len(replies) == 5:
+            done.set()
+        return {"ret": 0}
+
+    monkeypatch.setattr(bridge, "updates", updates)
+    monkeypatch.setattr(bridge, "request", send_reply)
+    tool = AIMessage(content="", tool_calls=[{"name": "bash", "id": "one", "args": {"command": "echo hi"}}])
+    path = "/api/v1/weixin/chat"
+    with client_for(tmp_path, replies=[AIMessage(content="hi"), AIMessage(content="yes"), tool,
+                                       AIMessage(content="denied")]) as client:
+        assert not client.get(path).json()["enabled"]
+        switched = client.post(path, json={"enabled": True}).json()
+        tid = switched["thread_id"]
+        assert switched["enabled"] and tid.startswith("weixin_")
+        assert waiting.wait(6), replies
+        assert replies[:2] == [("context-4", "hi"), ("context-5", "yes")]
+        assert "工作台" in replies[2][1] and "审批" in replies[3][1]
+        detail = client.get("/api/v1/sessions/detail", params={"thread_id": tid}).json()
+        assert detail["permission_mode"] == "read_only"
+        assert [row["content"] for row in detail["messages"]] == ["hello", "hi", "follow up", "yes", "run a tool"]
+        assert client.post("/api/v1/chat/approval", json={
+            "thread_id": tid, "interrupt_id": detail["pending_approval"]["id"], "approved": False,
+        }).status_code == 200
+        assert done.wait(5) and replies[-1] == ("context-7", "denied")
+        assert restarted.wait(4)
+        assert bridge.load_state(tmp_path)["cursor"] == "end"
+        assert client.post("/api/v1/weixin/pair", json={"action": "rebind"}).status_code == 409
+    restarted.clear()
+    with client_for(tmp_path) as client:
+        assert restarted.wait(5)
+        assert client.get(path).json()["thread_id"] == tid
+        assert not client.post(path, json={"enabled": False}).json()["enabled"]
+        assert "chat_since" not in bridge.load_state(tmp_path)
+        assert bridge.load_state(tmp_path)["context"] == "context-7"
+
+
+async def test_weixin_async_updates_protocol():
+    import httpx
+    from backend.app.modules.chat.weixin import bridge
+
+    def respond(request):
+        assert request.url.path == "/ilink/bot/getupdates"
+        assert request.headers["authorization"] == "Bearer private"
+        assert json.loads(request.content)["get_updates_buf"] == "cursor"
+        return httpx.Response(200, json={"ret": 0, "get_updates_buf": "next"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await bridge.updates(client, {"base_url": bridge.ORIGIN, "token": "private", "cursor": "cursor"})
+    assert result["get_updates_buf"] == "next"
+
+
+def test_weixin_decisions_resume_lead_and_worker(tmp_path, monkeypatch):
+    import asyncio
+    import re
+    from queue import Queue, Empty
+    from backend.app.modules.chat.weixin import bridge
+
+    inbox, outbox = Queue(), Queue()
+    bridge.save_state({"owner": "owner", "token": "test", "context": "first",
+                       "base_url": bridge.ORIGIN}, tmp_path)
+
+    async def updates(client, state):
+        while True:
+            try:
+                return {"msgs": inbox.get_nowait()}
+            except Empty:
+                await asyncio.sleep(.02)
+
+    def message(index, text, **extra):
+        return {"message_id": index, "from_user_id": "owner", "message_type": 1,
+                "context_token": str(index), "item_list": [{"type": 1, "text_item": {"text": text}}], **extra}
+
+    def respond(text, state):
+        outbox.put(text)
+
+    def until(fragment):
+        for _ in range(8):
+            reply = outbox.get(timeout=7)
+            if fragment in reply:
+                return reply
+        raise AssertionError(fragment)
+
+    def code(notice):
+        return re.search(r"同意 ([A-F0-9]{8})", notice)[1]
+
+    monkeypatch.setattr(bridge, "updates", updates)
+    monkeypatch.setattr(bridge, "send", respond)
+    delegate = AIMessage(content="", tool_calls=[dict(name="spawn_teammate", id="one",
+                         args={"name": "writer", "prompt": "write docs"})])
+    write = AIMessage(content="", tool_calls=[dict(name="write_file", id="two",
+                      args={"path": "docs/result", "content": "hello"})])
+    with client_for(tmp_path, replies=[delegate, AIMessage(content="waiting"), AIMessage(content="done")]) as client:
+        runtime = client.app.state.chat.runtime
+        runtime.team.model = ScriptedChatModel(responses=[write, AIMessage(content="worker done")])
+        tid = client.post("/api/v1/weixin/chat", json={"enabled": True}).json()["thread_id"]
+        inbox.put([message(1, "delegate")])
+        lead = code(until("spawn_teammate"))
+        inbox.put([message(2, "同意 " + lead, from_user_id="other"), message(3, "同意 " + lead, group_id="group"),
+                   message(4, "同意"), message(5, "待审批")])
+        assert code(until("spawn_teammate")) == lead
+        inbox.put([message(6, "同意 " + lead)])
+        worker = code(until("write_file"))
+        assert worker != lead
+        inbox.put([message(7, "同意 " + lead), message(8, "拒绝 " + worker)])
+        until("已拒绝")
+        until("done")
+        assert not (tmp_path / "docs/result").exists()
+        assert not runtime.permissions.grants(tid)
+        assert not runtime.permissions.pending(tid)
+        assert len(runtime.worker_model.calls) == 3
+
+
+def test_weixin_approval_codes_expire_and_hide_sensitive_data(monkeypatch):
+    from backend.app.modules.chat import weixin_approval as approvals
+
+    book = approvals.WeixinApprovals()
+    now = 10
+    monkeypatch.setattr(approvals.time, "monotonic", lambda: now)
+    cards = [(False, "one", {"tool": "bash", "args": {"command": "echo hi"}}),
+             (True, "two", {"tool": "read_file", "sensitive": True, "args": {"path": "private"}})]
+    notices = book.sync(cards)
+    assert "private" not in str(notices) and "工作台" in notices[1]
+    first, second = book.tickets
+    assert book.lookup(first).key == "one" and book.lookup(second) is None
+    now += 601
+    assert book.lookup(first) is None
+    book.sync(cards, repeat=True)
+    assert first not in book.tickets
+    book.sync([])
+    assert not book.tickets

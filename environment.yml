@@ -1,0 +1,10 @@
+name: AstraOps
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - nodejs=22
+  - pip
+  - pip:
+      - -e .[web,deepseek,openai,anthropic,dev]

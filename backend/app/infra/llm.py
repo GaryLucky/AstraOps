@@ -1,7 +1,7 @@
 """LangChain BaseChatModel implementations: Anthropic SDK bridge + deterministic test double."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 import json
 from typing import Any
 
@@ -9,12 +9,13 @@ from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -77,18 +78,23 @@ class AnthropicMessagesChatModel(BaseChatModel):
     """LangChain BaseChatModel wrapper over the official `anthropic` SDK."""
 
     model_name: str
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, repr=False, exclude=True)
+    auth_mode: str = "api_key"
     base_url: str | None = None
     max_tokens: int = 8000
     bound_tools: list[dict[str, Any]] = Field(default_factory=list)
     _client: Any = PrivateAttr(default=None)
 
     def model_post_init(self, __context: Any) -> None:
-        from anthropic import Anthropic
+        from anthropic import Anthropic, Omit
 
         kwargs: dict[str, Any] = {}
-        if self.api_key:
+        if self.api_key and self.auth_mode == "bearer":
+            kwargs["auth_token"] = self.api_key
+            kwargs["default_headers"] = {"X-Api-Key": Omit()}
+        elif self.api_key:
             kwargs["api_key"] = self.api_key
+            kwargs["default_headers"] = {"X-Api-Key": self.api_key, "Authorization": Omit()}
         if self.base_url:
             kwargs["base_url"] = self.base_url
         self._client = Anthropic(**kwargs)
@@ -131,13 +137,7 @@ class AnthropicMessagesChatModel(BaseChatModel):
 
         return RunnableLambda(_invoke_structured)
 
-    def _generate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: CallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
+    def _request(self, messages: list[BaseMessage], stop: list[str] | None, **kwargs: Any) -> dict[str, Any]:
         system, api_messages = _messages_to_anthropic(messages)
         req: dict[str, Any] = {
             "model": self.model_name,
@@ -151,7 +151,10 @@ class AnthropicMessagesChatModel(BaseChatModel):
         if stop:
             req["stop_sequences"] = stop
 
-        resp = self._client.messages.create(**req)
+        return req
+
+    @staticmethod
+    def _message(resp: Any) -> AIMessage:
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         for block in getattr(resp, "content", []):
@@ -170,7 +173,7 @@ class AnthropicMessagesChatModel(BaseChatModel):
         usage = getattr(resp, "usage", None)
         in_tok = int(getattr(usage, "input_tokens", 0) or 0)
         out_tok = int(getattr(usage, "output_tokens", 0) or 0)
-        ai = AIMessage(
+        return AIMessage(
             content="\n".join(text_parts),
             tool_calls=tool_calls,
             usage_metadata={
@@ -180,7 +183,27 @@ class AnthropicMessagesChatModel(BaseChatModel):
             },
             response_metadata={"stop_reason": getattr(resp, "stop_reason", "end_turn")},
         )
-        return ChatResult(generations=[ChatGeneration(message=ai)])
+
+    def _generate(
+        self, messages: list[BaseMessage], stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any,
+    ) -> ChatResult:
+        response = self._client.messages.create(**self._request(messages, stop, **kwargs))
+        return ChatResult(generations=[ChatGeneration(message=self._message(response))])
+
+    def _stream(
+        self, messages: list[BaseMessage], stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        with self._client.messages.stream(**self._request(messages, stop, **kwargs)) as stream:
+            for delta in stream.text_stream:
+                yield ChatGenerationChunk(message=AIMessageChunk(content=delta))
+            # The SDK assembles partial tool JSON. Emit it once, after all text deltas.
+            final = self._message(stream.get_final_message())
+            yield ChatGenerationChunk(message=AIMessageChunk(
+                content="", tool_calls=final.tool_calls, usage_metadata=final.usage_metadata,
+                response_metadata=final.response_metadata,
+            ))
 
 
 class ScriptedChatModel(BaseChatModel):

@@ -78,7 +78,7 @@ class SecurityPolicyEngine:
         return tool_name in FILES or tool_name.lower() in self.confirm_tools
 
     def _gated_action(self, mode: PermissionMode) -> Literal["review", "confirm"]:
-        return "review" if mode == "auto_review" else "confirm"
+        return "review" if mode in {"auto_review", "ai_full"} else "confirm"
 
     def evaluate_tool_call(
         self,
@@ -121,9 +121,38 @@ class SecurityPolicyEngine:
             except (OSError, ValueError, RuntimeError):
                 return InterceptVerdict("deny", "Permission denied: protected or invalid file")
             if path_kind(root, target) == "sensitive":
+                if mode == "ai_full":
+                    return InterceptVerdict(
+                        "deny",
+                        "Permission denied by Auto Review: 全权 AI 审批模式下禁止直接通过文件工具读写敏感文件或 skills/ 目录。\n"
+                        "Suggested alternative: 如需管理或读取技能请改用 load_skill / save_skill 工具；"
+                        "如需读写配置示例请改用非敏感文件名（如 env.template 或 config.example.json）后重新提交 AI 审批。",
+                    )
                 return InterceptVerdict("confirm", "敏感文件只允许单次授权。")
             if tool_name in WRITES and mode == "read_only" and not granted:
                 return InterceptVerdict("escalate" if role == "teammate" else "confirm", "写入文件需要用户授权。")
+
+        if tool_name in {"delete_skill", "set_skill_enabled"}:
+            source = tool_args.get("source")
+            name = tool_args.get("name")
+            if (role != "lead" or source not in ("builtin", "workspace", "global")
+                    or not isinstance(name, str) or not SKILL_NAME_RE.fullmatch(name)):
+                return InterceptVerdict("deny", "仅主代理可管理指定层级的技能。")
+            if tool_name == "delete_skill":
+                if source == "builtin":
+                    return InterceptVerdict("deny", "内置技能只允许启停。")
+                return InterceptVerdict(
+                    "review" if mode == "ai_full" else "confirm",
+                    "将删除该技能的整个目录，包括脚本和附件。",
+                )
+            if type(tool_args.get("enabled")) is not bool:
+                return InterceptVerdict("deny", "启用状态必须是布尔值。")
+            scope = "所有工作区" if source == "global" else "当前工作区"
+            action = "启用" if tool_args["enabled"] else "停用"
+            return InterceptVerdict(
+                "review" if mode == "ai_full" else "confirm",
+                f"将在{scope}{action}技能 {name}。",
+            )
 
         if tool_name == "save_skill":
             if role != "lead":
@@ -142,10 +171,13 @@ class SecurityPolicyEngine:
                     f"Permission denied: built-in skill '{name}' is reserved and cannot be overwritten",
                 )
             if scope == "global":
-                return InterceptVerdict("confirm", "写入全局 skill 会影响本机所有 Agent，需要人工确认。")
+                return InterceptVerdict(
+                    "review" if mode == "ai_full" else "confirm",
+                    "写入全局 skill 会影响本机所有 Agent，需要审查确认。",
+                )
             if mode == "read_only":
                 return InterceptVerdict("confirm", "只读模式下新增工作区 skill 需要用户授权。")
-            if mode == "auto_review":
+            if mode in {"auto_review", "ai_full"}:
                 return InterceptVerdict("review", "新增工作区 skill 交由独立审查 Agent 判断。")
             return InterceptVerdict("allow")
 
@@ -169,7 +201,11 @@ class SecurityPolicyEngine:
 
     def evaluate_tool_context(self, context: dict[str, Any]) -> InterceptVerdict:
         raw_mode = context.get("mode")
-        mode: PermissionMode = raw_mode if raw_mode in {"read_only", "auto", "auto_review"} else DEFAULT_PERMISSION_MODE
+        mode: PermissionMode = (
+            raw_mode
+            if raw_mode in {"read_only", "auto", "auto_review", "ai_full"}
+            else DEFAULT_PERMISSION_MODE
+        )
         return self.evaluate_tool_call(
             tool_name=str(context.get("name", "")),
             tool_args=dict(context.get("args", {}) or {}),

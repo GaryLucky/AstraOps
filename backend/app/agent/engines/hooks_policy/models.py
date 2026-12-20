@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-PermissionMode = Literal["read_only", "auto", "auto_review"]
+PermissionMode = Literal["read_only", "auto", "auto_review", "ai_full"]
 DEFAULT_PERMISSION_MODE: PermissionMode = "auto"
-PERMISSION_MODES: tuple[PermissionMode, ...] = ("read_only", "auto", "auto_review")
+PERMISSION_MODES: tuple[PermissionMode, ...] = ("read_only", "auto", "auto_review", "ai_full")
 PERMISSION_MODE_LABELS: dict[PermissionMode, str] = {
     "read_only": "Read Only（只读模式）",
     "auto": "Auto / Default（默认模式）",
     "auto_review": "Auto Review（自动审批模式）",
+    "ai_full": "AI Full（全权 AI 审批模式）",
 }
 _MODE_ALIASES: dict[str, PermissionMode] = {
     "read_only": "read_only",
@@ -24,6 +25,14 @@ _MODE_ALIASES: dict[str, PermissionMode] = {
     "autoreview": "auto_review",
     "auto-review": "auto_review",
     "review": "auto_review",
+    "ai_full": "ai_full",
+    "aifull": "ai_full",
+    "ai-full": "ai_full",
+    "full_ai": "ai_full",
+    "full-ai": "ai_full",
+    "ai_autonomous": "ai_full",
+    "ai_decide": "ai_full",
+    "ai": "ai_full",
 }
 
 
@@ -32,7 +41,7 @@ def normalize_permission_mode(value: str | None) -> PermissionMode:
         return DEFAULT_PERMISSION_MODE
     key = value.strip().lower()
     if key not in _MODE_ALIASES:
-        raise ValueError(f"不支持的权限模式 '{value}'，可选：read_only、auto、auto_review。")
+        raise ValueError(f"不支持的权限模式 '{value}'，可选：read_only、auto、auto_review、ai_full。")
     return _MODE_ALIASES[key]
 
 

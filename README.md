@@ -14,7 +14,7 @@ Agent 调用 `todo_write` 时，对话会显示每个步骤的状态、完成数
 
 ### 三层 Skills 配置中心
 
-点击左下角「设置 · Skills」打开配置中心，可以查看内置、工作区和外部全局技能，预览技能源码，并新建自定义技能。保存后下一轮对话立即生效。
+点击左下角「设置 · 技能与模型 → Skills 技能库」打开配置中心，可以查看内置、工作区和外部全局技能，预览技能源码，并新建自定义技能。保存后下一轮对话立即生效。
 
 ![AstraOps 三层 Skills 配置中心，展示技能列表、详情与源码预览](docs/images/skills-center.png)
 
@@ -30,14 +30,23 @@ Agent 调用 `todo_write` 时，对话会显示每个步骤的状态、完成数
 
 ### 配置模型
 
-在仓库根目录使用已准备好的 Python 环境安装 Web 和 DeepSeek 依赖。首次配置时，从示例创建 `.env`，然后在文件中填写 `DEEPSEEK_API_KEY`。
+在仓库根目录安装 Web 和模型依赖。启动后可直接在工作台「设置 → 模型与连接」选择协议，填写模型 ID、接口地址和密钥。也可以用 [.env.example](.env.example) 配置启动默认值。
 
 ```powershell
 python -m pip install -e ".[web,deepseek]"
-if (-not (Test-Path -LiteralPath .env)) {
-    Copy-Item -LiteralPath .env.example -Destination .env
-}
 ```
+
+| 协议 | `LLM_PROVIDER` | 地址变量及默认值 | 凭据 |
+|---|---|---|---|
+| Claude Messages | `anthropic` 或 `claude` | `ANTHROPIC_BASE_URL` 默认 `https://api.anthropic.com` | `ANTHROPIC_API_KEY`，使用 Bearer 的网关可设置 `ANTHROPIC_AUTH_TOKEN` |
+| OpenAI Chat Completions | `openai` | `OPENAI_BASE_URL` 默认 `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| DeepSeek | `deepseek` | `DEEPSEEK_BASE_URL` 默认 `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+
+两种兼容接口均可使用服务商提供的自定义模型 ID。Claude 请求会追加 `/v1/messages`，OpenAI 请求会追加 `/chat/completions`。也可以直接粘贴完整端点。使用环境变量时设定 `MODEL_ID`，独立评估、审查和备用模型需在同一服务上可用。 [Claude Messages](https://platform.claude.com/docs/en/api/messages/create) · [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+「测试连接」向所填地址发送一条简短请求。「保存并使用」切换当前 Web 工作区的模型，下一轮生效。切换到其他协议、地址或模型 ID 时，评估和审查跟随新模型，原服务的备用模型暂停使用。切回默认配置后恢复原设置。
+
+Web 端优先使用当前工作区保存的配置。界面输入的新密钥以明文存放于 `.agent/model-connections.json`，已在 Git 忽略范围内。沿用环境变量中的密钥时只保存连接参数。浏览器只接收密钥是否已配置的标记。CLI 继续读取环境变量和 `.env`。
 
 ### 启动 Web 工作台
 
@@ -75,6 +84,7 @@ npm run dev
 | `/permissions`、`/permissions revoke 授权ID` | 查看本会话的待审批请求和有效授权，或撤销某条授权。 |
 | `/history 5` | 查看最近 5 条对话预览。省略数量时显示 10 条，可选 1 到 100 条。 |
 | `/sessions` | 列出最近的会话，点击一行打开。`/threads` 是同一命令的别名。 |
+| `/skill` | 列出各层技能、用途和生效状态。点击条目可进入设置，重新查看列表可获取最新状态。 |
 | `/new [会话 ID]` | 创建会话，省略 ID 时自动生成。 |
 | `/use 会话ID`、`/resume 会话ID` | 打开已有会话。可从会话详情或会话列表复制 ID。 |
 | `/graph` | 查看主 Agent 的 Mermaid 运行图。可放大查看、切换到源码或直接复制代码。实线表示固定连接，虚线表示条件分支。 |
@@ -138,19 +148,55 @@ Web 前端负责会话列表、输入、Markdown 回复、计划进度和审批�
 | Workflow 工作流 | 重复运行预先注册的多步任务 | 通过 LangGraph `Send` 并发执行子步骤，用执行日志支持恢复，并限制并发和 Token 预算。 |
 | Cron 与后台命令 | 延后处理、周期执行或等待耗时命令 | 定时触发和后台完成事件会进入入站队列，供对应会话在可继续时处理。 |
 
-Skills 按需提供任务指引。点击左下角「设置 · Skills」可以查看内置技能、新建和编辑自定义技能、复制层级或二次确认删除。技能保存后下一轮对话立即生效，无需重启。
+Skills 按需提供任务指引。点击左下角「设置 · 技能与模型 → Skills 技能库」可以查看内置技能、新建和编辑自定义技能、复制层级或二次确认删除。技能保存后下一轮对话立即生效，无需重启。
 
 | 层级 | 目录 | 同名优先级与权限 |
 |---|---|---|
-| 内置 builtin | `backend/app/agent/skills/` | 始终加载，名称保留，不能被自定义技能覆盖或通过界面修改 |
+| 内置 builtin | `backend/app/agent/skills/` | 默认启用，按工作区启停。内置文件只读，停用后仍保留名称 |
 | 工作区 workspace | `<workspace>/skills/` | 当前工作区所有会话共享，优先于同名全局技能 |
 | 全局 global | `~/.astraops/skills/` | 同一配置下各工作区共享，可用 `ASTRAOPS_GLOBAL_SKILLS_DIR` 指定其他目录 |
 
-主代理可用 `save_skill` 保存可复用的操作流程。工作区技能在 `auto` 模式下直接保存，`read_only` 模式需人工确认，`auto_review` 模式交由独立审查模型判断。全局技能在所有模式下均需人工确认。队友可以查看技能目录并调用 `load_skill`，新一轮队友任务也会更新目录。技能删除由设置界面的人工操作完成。
+内置 [skill-creator](backend/app/agent/skills/skill-creator/SKILL.md) 帮助主代理把已验证的操作保存为技能。[skill-loader](backend/app/agent/skills/skill-loader/SKILL.md) 帮助代理按名称和来源加载技能。例如，先说“把刚才的排查步骤创建为工作区技能 api-check”，再说“加载 api-check，列出需要准备的参数”。
+
+主代理通过 `save_skill` 保存技能。工作区技能在 `auto` 模式下直接保存，`read_only` 模式需人工确认，`auto_review` 模式交由独立审查模型判断。全局技能在所有模式下均需人工确认。
+
+在「设置 → Skills」选择条目可切换启用状态。停用后，主代理和队友的可用目录会更新，`load_skill` 只读取当前生效的版本。停用工作区版本后，同名且已启用的全局版本接替。全局开关影响共享该目录的所有工作区。命令结果保留查询时的快照。
+
+也可以直接说“停用工作区的 api-check”或“删除全局的 api-check”。主代理通过 `list_skills` 查看状态，执行 `set_skill_enabled` 或 `delete_skill` 前需人工单次确认。删除仅适用于工作区和全局技能，会移除该技能目录及其中的脚本和附件。
 
 设置界面展示每层条目及其生效或被覆盖状态。复制操作复制技能的名称、描述和指令正文，脚本与附件需要另行管理。技能正文上限为 64,000 个 UTF-8 字节。被覆盖的自定义文件仍可查看与删除。
 
 MCP 可连接宿主配置的 Stdio 服务，将可用工具接入运行时。Web 端按策略弹出工具审批，文件工具也会校验目标路径是否在当前工作区内。 [工具封装](backend/app/agent/tools/) · [协作引擎](backend/app/agent/graphs/team_graph.py) · [权限策略](backend/app/agent/engines/hooks_policy/)
+
+### 用对话查数据库、看日志和发告警
+
+在项目环境运行 `python -m pip install -e ".[database]"`，参照 [.env.example](.env.example) 在本机配置只读数据库账号、Docker 映射端口和需要的群机器人 Webhook。更新环境变量后重启后端。
+
+| 内置 Skill | 可以直接在聊天框输入 |
+|---|---|
+| [relational-db](backend/app/agent/skills/relational-db/SKILL.md) | “看看默认数据库有哪些表。” 接着问 “按刚才那张表的状态分组统计，附上实际执行的 SQL。” 支持 MySQL、PostgreSQL 和 SQLite。 |
+| [service-log-monitor](backend/app/agent/skills/service-log-monitor/SKILL.md) | “监听工作区的 api.log 一分钟，分析出现的错误，把异常摘要发到我的微信。” 可以随时追问最近的异常与投递回执。 |
+| [group-bot](backend/app/agent/skills/group-bot/SKILL.md) | “把这次故障的影响和下一步排查建议整理成微信消息，先给我预览。” |
+
+#### 在聊天框绑定个人微信
+
+1. 发送 `/weixin` 或「绑定微信机器人」。在对话卡片里用手机微信扫码，按手机提示确认。需要验证码时，仅在卡片内填写。
+2. 用扫码的微信向 ClawBot 单聊发送「你好」。卡片显示「微信桥接已就绪」后，日志监听可用 `--notify weixin` 将告警发到该单聊。
+3. 二维码失效时点「刷新二维码」。再次发送 `/weixin` 可查看本地绑定状态，或继续等待单聊消息。
+
+**要和 Agent 聊天**，在 `/weixin` 卡片点「开启微信对话」，再给 ClawBot 发一条新文字。首次发送的「你好」只用于确认收件人。点击「打开微信会话」可查看多轮记录、工具调用和待审批操作。开启后可关闭网页，FastAPI 需保持运行，重启后自动恢复监听。关闭微信对话不影响告警发送。
+
+系统只处理绑定账号的单聊文字，忽略群聊、媒体和机器人自己的回复。微信消息会进入工作区中的独立会话「微信 · ClawBot」，由工作区配置的模型处理。初始权限为只读。主 Agent 和队友申请权限时，微信会显示执行者、工具及参数。核对后回复「同意 编号」或「拒绝 编号」，每次只处理对应的一次操作。编号有效期为 10 分钟，重启后失效。发送「待审批」可重新查看未处理请求。涉及敏感信息或过长的请求请在工作台处理。微信端无法授予长期权限或切换权限模式。普通网页消息不会自动转发到手机。
+
+绑定对当前工作区的所有会话生效。请勿分享二维码。历史卡片仅保留绑定入口，验证码和二维码不会写入聊天记录。
+
+也可以从仓库根目录执行以下命令，在终端绑定默认 Web 工作区。自定义工作区应在实际工作区内执行绑定脚本。
+
+```powershell
+python -m pip install -e ".[weixin]"
+Set-Location workspace
+python ../backend/app/agent/skills/group-bot/scripts/weixin_bridge.py bind
+```
 
 ### AstraBus 的三条通道
 

@@ -32,7 +32,8 @@ const labels: Record<string, string> = {
   rule_allowed: '命中任务授权', unknown: '结果未知',
   review_requested: '提交自动审查', review_allowed: '自动审查通过',
   review_denied: '自动审查拦截', review_escalated: '审查转交人工',
-  mode_read_only: '切换为只读模式', mode_auto: '切换为默认模式', mode_auto_review: '切换为自动审批模式',
+  mode_read_only: '切换为只读模式', mode_auto: '切换为默认模式',
+  mode_auto_review: '切换为自动审批模式', mode_ai_full: '切换为全权 AI 审批模式',
 }
 
 async function refresh() {

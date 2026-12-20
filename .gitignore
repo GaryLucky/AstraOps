@@ -19,3 +19,6 @@ worksapce/*
 /workspace/奥特曼大战郑云涛.md
 /workspace/奥特曼打小怪兽.md
 /workspace/罗佳伟.md
+/workspace/_*
+/workspace/*_env.bat
+/workspace/*.sql

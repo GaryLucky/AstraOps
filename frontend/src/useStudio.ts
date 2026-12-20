@@ -8,7 +8,9 @@ const BUSY_RETRY_MS = 1000
 
 function loadStoredMode(): PermissionMode {
   const saved = localStorage.getItem('astraops.permission_mode')
-  return saved === 'read_only' || saved === 'auto' || saved === 'auto_review' ? saved : 'auto'
+  return saved === 'read_only' || saved === 'auto' || saved === 'auto_review' || saved === 'ai_full'
+    ? saved
+    : 'auto'
 }
 export const statuses: Readonly<Record<string, string>> = {
   idle: '就绪', allow: '已回复', achieved: '目标达成', failed: '目标未达成',
@@ -25,6 +27,7 @@ export function useStudio() {
   const preferredMode = ref<PermissionMode>(loadStoredMode())
   const permissionRevision = ref(0)
   const commands = ref<CommandSpec[]>([])
+  const weixinCardId = ref<number>()
   const showTrace = ref(localStorage.getItem('astraops.trace') !== 'off')
   const streamText = ref(localStorage.getItem('astraops.stream') !== 'off')
   const liveGoal = ref<GoalEvent[]>([])
@@ -112,6 +115,7 @@ export function useStudio() {
   let disposed = false
 
   function updateSession(session: Session, promote = false) {
+    if (session.thread_id !== current.value?.thread_id) weixinCardId.value = undefined
     current.value = session
     if (session.permission_mode) {
       preferredMode.value = session.permission_mode
@@ -128,7 +132,9 @@ export function useStudio() {
   function applyTurn({ session, outcome }: TurnResult, promote: boolean) {
     updateSession(session, promote)
     if (outcome?.status === 'command') {
-      const card = session.commands.at(-1)?.card
+      const record = session.commands.at(-1)
+      const card = record?.card
+      if (card?.name === 'weixin') weixinCardId.value = record?.id
       if (card && card.enabled !== null) {
         if (card.name === 'trace') showTrace.value = card.enabled
         if (card.name === 'stream') streamText.value = card.enabled
@@ -234,7 +240,7 @@ export function useStudio() {
       }, delayOverride ?? POLL_INTERVAL_MS)
       return
     }
-    if (!session.pending_approval && ((session.scheduled_jobs ?? 0) > 0 || session.team_sync)) {
+    if (!session.pending_approval && ((session.scheduled_jobs ?? 0) > 0 || session.team_sync || session.thread_id.startsWith('weixin_'))) {
       const targetId = session.thread_id
       pollTimer = window.setTimeout(() => {
         void syncBackgroundSession(targetId)
@@ -287,7 +293,7 @@ export function useStudio() {
         connection.value = 'setup'
         sessions.value = []
         current.value = undefined
-        notice.value = { message: '请配置后端模型和 API Key，重启服务后刷新。', error: true }
+        notice.value = { message: '请打开「设置 → 模型与连接」，填写模型 ID 和 API Key。', error: true }
         return
       }
       connection.value = 'ready'
@@ -425,7 +431,7 @@ export function useStudio() {
   return {
     connection, health, busy, current, sessions, prompt, messages, notice, ready, approval, canCompose, sessionStatus,
     lastUserIndex, activeActivityIndex, activityPanels, planPanels, historyActivity,
-    commands, timeline, goalPanels, showTrace, commandError, waiting, canSend,
+    commands, timeline, weixinCardId, goalPanels, showTrace, commandError, waiting, canSend,
     permissionMode, modeChanging, setPermissionMode,
     renaming, renameSession,
     refresh, selectSession, createSession, send, decide, permissionRevision,

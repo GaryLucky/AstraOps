@@ -154,6 +154,13 @@ class CronEngine:
         for job in removed_jobs:
             self.bus.events.publish("cron.completed", {"id": job.id}, source="cron", thread_id=job.thread_id)
 
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def has_queued_event(self, job_id: str) -> bool:
+        return self.bus.ingress.has_job_event(job_id)
+
     def list_jobs(self) -> list[CronJob]:
         with self._lock:
             return list(self._jobs.values())

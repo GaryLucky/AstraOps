@@ -1,13 +1,30 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { api } from './api'
 import type { SkillDetail, SkillListing, SkillSummary } from './api'
 import { renderMarkdown } from './markdown'
+import ContextSettings from './ContextSettings.vue'
+import CronSettings from './CronSettings.vue'
 import ModelSettings from './ModelSettings.vue'
 import { SKILL_NAME_PATTERN, SKILL_SOURCE_LABELS, skillStatus, useSkills } from './useSkills'
 
-const props = defineProps<{ initialSkill?: SkillSummary; setup?: boolean }>()
-const emit = defineEmits<{ close: []; modelSaved: [] }>()
-const tab = ref<'skills' | 'model'>(props.setup ? 'model' : 'skills')
+export type SettingsTab = 'skills' | 'model' | 'context' | 'cron'
+
+const props = defineProps<{
+  initialSkill?: SkillSummary
+  initialTab?: SettingsTab
+  currentThreadId?: string
+  workspaceName?: string
+  setup?: boolean
+}>()
+const emit = defineEmits<{
+  close: []
+  modelSaved: []
+  openSession: [threadId: string]
+  cronChanged: [count: number]
+}>()
+const tab = ref<SettingsTab>(props.initialTab ?? (props.setup ? 'model' : 'skills'))
+const cronCount = ref(0)
 const dialog = ref<HTMLDialogElement>()
 let selectionVersion = 0
 
@@ -170,6 +187,7 @@ async function handleCopy(toSource: 'workspace' | 'global', overwrite = false) {
 
 onMounted(async () => {
   dialog.value?.showModal()
+  void api.crons().then((res) => { cronCount.value = res.jobs.length }).catch(() => {})
   await loadCatalog()
   if (selectionVersion) return
   const first = props.initialSkill ?? workspaceSkills.value[0] ?? globalSkills.value[0] ?? builtinSkills.value[0]
@@ -193,7 +211,10 @@ function isSelected(item: SkillListing): boolean {
       <aside class="settings-nav" aria-label="设置分类">
         <div class="settings-brand">
           <span aria-hidden="true">⚙</span>
-          <strong id="settings-title">AstraOps 设置</strong>
+          <div>
+            <strong id="settings-title">AstraOps 设置</strong>
+            <small v-if="workspaceName" class="settings-ws-subtitle">📁 {{ workspaceName }}</small>
+          </div>
         </div>
         <button class="settings-tab" :class="{ active: tab === 'skills' }" type="button" @click="tab = 'skills'">
           <span>✦ Skills 技能库</span>
@@ -202,13 +223,26 @@ function isSelected(item: SkillListing): boolean {
         <button class="settings-tab" :class="{ active: tab === 'model' }" type="button" @click="tab = 'model'">
           <span>模型与连接</span>
         </button>
-        <button class="settings-tab" type="button" disabled title="即将推出">
-          <span>通用偏好</span>
-          <small>即将推出</small>
+        <button class="settings-tab" :class="{ active: tab === 'context' }" type="button" @click="tab = 'context'">
+          <span>上下文工程</span>
+          <small>记忆·压缩</small>
+        </button>
+        <button class="settings-tab" :class="{ active: tab === 'cron' }" type="button" @click="tab = 'cron'">
+          <span>⏱ 定时任务</span>
+          <small class="settings-count">{{ cronCount }}</small>
         </button>
       </aside>
 
       <ModelSettings v-show="tab === 'model'" @close="emit('close')" @saved="emit('modelSaved')" />
+      <ContextSettings v-show="tab === 'context'" @close="emit('close')" />
+      <CronSettings
+        v-show="tab === 'cron'"
+        :current-thread-id="currentThreadId"
+        :active="tab === 'cron'"
+        @close="emit('close')"
+        @open-session="emit('openSession', $event)"
+        @changed="(n) => { cronCount = n; emit('cronChanged', n) }"
+      />
       <div v-show="tab === 'skills'" class="settings-content">
         <header class="settings-header">
           <div>

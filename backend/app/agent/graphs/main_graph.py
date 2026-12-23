@@ -222,34 +222,50 @@ def build_main_agent_graph(
             "status": "running",
         }
 
+    def _estimate_system_reserved_budget(state: AgentState) -> int:
+        limit = int(getattr(compaction_engine, "context_limit", 50_000))
+        if limit < 4_000:
+            return 0
+        raw = (
+            800
+            + len(skill_engine.format_catalog())
+            + len(memory_engine.read_index())
+            + len((state.get("goal_active") or {}).get("condition") or "")
+        )
+        return min(raw, int(limit * 0.4))
+
     async def prepare_context(state: AgentState) -> dict[str, Any]:
         msgs = list(state.get("messages", []))
         rounds_todo = int(state.get("rounds_since_todo", 0))
         updates: dict[str, Any] = {}
+        injected_reminder = False
 
         if rounds_todo >= 3:
             reminder = internal_human_message("<reminder>Update your todos using todo_write.</reminder>")
             msgs.append(reminder)
             updates["rounds_since_todo"] = 0
-            compacted, _ = await compaction_engine.prepare_messages(
+            injected_reminder = True
+
+        reserved = _estimate_system_reserved_budget(state)
+        try:
+            compacted, mutated = await compaction_engine.prepare_messages(
+                msgs, state.get("active_request", ""), reserved_budget=reserved
+            )
+        except TypeError:
+            compacted, mutated = await compaction_engine.prepare_messages(
                 msgs, state.get("active_request", "")
             )
-            updates["messages"] = ReplaceMessages(compacted)
-            return updates
-
-        compacted, mutated = await compaction_engine.prepare_messages(
-            msgs, state.get("active_request", "")
-        )
         await bus.events.apublish(
             "graph.context",
             {
                 "messages": len(compacted),
                 "chars": compaction_engine.estimate_size(compacted),
+                "reserved_budget": reserved,
                 "compacted": mutated,
             },
             source="main_graph",
         )
-        if mutated:
+        if mutated or injected_reminder:
             updates["messages"] = ReplaceMessages(compacted)
         return updates
 

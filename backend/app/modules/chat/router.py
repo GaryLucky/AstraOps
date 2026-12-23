@@ -8,6 +8,7 @@ from fastapi.responses import StreamingResponse
 from backend.app.agent.host.commands import CommandSpec, WEB_COMMANDS
 
 from ...core.errors import APIError
+from ...core.workspaces import resolve_workspace_slot
 from .schemas import (
     ApprovalRequest,
     PermissionDecision,
@@ -35,10 +36,10 @@ router = APIRouter(
 
 
 async def get_chat_service(request: Request) -> ChatService:
-    service = request.app.state.chat
-    if service is None:
+    slot = await resolve_workspace_slot(request)
+    if slot.chat is None:
         raise APIError(503, "SETUP_REQUIRED", "请在「设置 → 模型与连接」配置模型和 API Key。")
-    return service
+    return slot.chat
 
 
 RuntimeService = Annotated[ChatService, Depends(get_chat_service)]

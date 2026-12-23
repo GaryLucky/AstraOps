@@ -1,6 +1,8 @@
 """Workspace-specific Web model profiles. Stored keys are bound to their protocol and endpoint."""
 from __future__ import annotations
 
+from contextlib import suppress
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -50,9 +52,18 @@ class ModelConnection(BaseModel):
 
 
 class ModelConnections:
-    def __init__(self, defaults: AstraConfig, *, include_environment: bool = False):
+    def __init__(
+        self,
+        defaults: AstraConfig,
+        *,
+        include_environment: bool = False,
+        global_path: Path | None = None,
+        shared_seed: dict | None = None,
+    ):
         self.defaults = defaults
         self.path = defaults.workspace / ".agent" / "model-connections.json"
+        self.global_path = global_path
+        self._has_seed = False
         provider = defaults.provider or infer_provider(defaults.model_id)
         if provider == "claude":
             provider = "anthropic"
@@ -78,12 +89,41 @@ class ModelConnections:
                         continue
                     self.env_keys[other, candidate.base_url, mode] = key
         self.active = provider
+
+        if shared_seed and isinstance(shared_seed.get("profiles"), list):
+            self._apply_saved_payload(shared_seed)
+            self._has_seed = True
+
+        global_saved = read_json_or_default(self.global_path, None) if self.global_path is not None else None
+        if isinstance(global_saved, dict) and isinstance(global_saved.get("profiles"), list):
+            self._apply_saved_payload(global_saved)
+            self._has_seed = True
+
         saved = read_json_or_default(self.path, None)
-        if saved:
-            for raw in saved["profiles"]:
+        if isinstance(saved, dict) and isinstance(saved.get("profiles"), list):
+            self._apply_saved_payload(saved)
+            self._has_seed = True
+            if self.global_path is not None and not self.global_path.is_file():
+                with suppress(OSError):
+                    atomic_write_json(self.global_path, saved)
+
+    def _apply_saved_payload(self, saved: dict) -> None:
+        for raw in saved.get("profiles", []):
+            try:
                 profile = ModelConnection.model_validate(raw)
-                self.profiles[profile.provider] = profile
+            except Exception:
+                continue
+            self.profiles[profile.provider] = profile
+        if isinstance(saved.get("active"), str) and saved["active"]:
             self.active = saved["active"]
+
+    def export_payload(self) -> dict | None:
+        if not self.profiles:
+            return None
+        return {
+            "active": self.active,
+            "profiles": [item.model_dump() for item in self.profiles.values()],
+        }
 
     def key_for(self, profile: ModelConnection) -> str:
         if profile.api_key:
@@ -115,7 +155,12 @@ class ModelConnections:
         return self.defaults.model_copy(update=updates)
 
     def startup_config(self) -> AstraConfig:
-        if self.active not in self.profiles or not self.path.is_file():
+        has_saved = (
+            self._has_seed
+            or self.path.is_file()
+            or (self.global_path is not None and self.global_path.is_file())
+        )
+        if self.active not in self.profiles or not has_saved:
             return self.defaults
         return self.config_for(self.profiles[self.active])
 
@@ -124,8 +169,14 @@ class ModelConnections:
         if not profile.api_key and current and current.base_url == profile.base_url and current.auth_mode == profile.auth_mode:
             profile = profile.model_copy(update={"api_key": current.api_key})
         profiles = {**self.profiles, profile.provider: profile}
-        atomic_write_json(self.path, {
-            "active": profile.provider, "profiles": [item.model_dump() for item in profiles.values()],
-        })
+        payload = {
+            "active": profile.provider,
+            "profiles": [item.model_dump() for item in profiles.values()],
+        }
+        atomic_write_json(self.path, payload)
+        if self.global_path is not None:
+            with suppress(OSError):
+                atomic_write_json(self.global_path, payload)
         self.profiles = profiles
         self.active = profile.provider
+        self._has_seed = True

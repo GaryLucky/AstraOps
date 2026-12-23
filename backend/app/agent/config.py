@@ -38,6 +38,8 @@ class AstraConfig(BaseModel):
     context_limit: int = 50000
     persist_threshold: int = 30000
     keep_recent_tool_results: int = 3
+    memory_mode: Literal["hybrid", "keyword", "off"] = "hybrid"
+    compaction_mode: Literal["full", "fast_no_llm", "off"] = "full"
 
     goal_block_cap: int = 8
     workflow_concurrency: int = 8
@@ -83,6 +85,15 @@ class AstraConfig(BaseModel):
             else default_global_skills_dir()
         )
 
+        raw_mem_mode = (os.getenv("ASTRAOPS_MEMORY_MODE") or "").strip().lower()
+        mem_mode: Literal["hybrid", "keyword", "off"] = (
+            raw_mem_mode if raw_mem_mode in {"hybrid", "keyword", "off"} else "hybrid"  # type: ignore[assignment]
+        )
+        raw_comp_mode = (os.getenv("ASTRAOPS_COMPACTION_MODE") or "").strip().lower()
+        comp_mode: Literal["full", "fast_no_llm", "off"] = (
+            raw_comp_mode if raw_comp_mode in {"full", "fast_no_llm", "off"} else "full"  # type: ignore[assignment]
+        )
+
         return cls(
             workspace=(workspace or Path.cwd()).resolve(),
             model_id=model_id,
@@ -95,5 +106,7 @@ class AstraConfig(BaseModel):
             api_key=api_key,
             base_url=base_url,
             max_turns=max_turns,
+            memory_mode=mem_mode,
+            compaction_mode=comp_mode,
             global_skills_dir=global_skills,
         )

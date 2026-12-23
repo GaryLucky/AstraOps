@@ -1,5 +1,89 @@
-"""Public API for context compaction."""
+"""Public API for the componentized 5-Stage context compaction engine."""
 
-from backend.app.agent.engines.compaction.engine import ARCHIVE_PREFIX, PERSISTED_MARKER, CompactionEngine
+from backend.app.agent.engines.compaction.engine import CompactionEngine
+from backend.app.agent.engines.compaction.estimators import (
+    CharBudgetEstimator,
+    WeightedTokenEstimator,
+)
+from backend.app.agent.engines.compaction.protocols import (
+    ARCHIVE_PREFIX,
+    PERSISTED_MARKER,
+    BudgetEstimator,
+    CompactionContext,
+    CompactionProfile,
+    CompactionStage,
+    ModelAwareComponent,
+    SpillStore,
+    TranscriptArchiver,
+)
+from backend.app.agent.engines.compaction.registry import (
+    ComponentOptionSpec,
+    ProfileSpec,
+    StageSpec,
+    get_registered_profile,
+    list_registered_archivers,
+    list_registered_estimators,
+    list_registered_profiles,
+    list_registered_spill_stores,
+    list_registered_stages,
+    register_budget_estimator,
+    register_compaction_profile,
+    register_compaction_stage,
+    register_spill_store,
+    register_transcript_archiver,
+    unregister_compaction_stage,
+)
+from backend.app.agent.engines.compaction.stages import (
+    ArchiveSnipStage,
+    HistorySummaryStage,
+    LargeOutputSpillStage,
+    MicroCompactToolStage,
+    ProportionalFitStage,
+    safe_tail_boundary,
+)
+from backend.app.agent.engines.compaction.stores import (
+    FileSpillStore,
+    InMemorySpillStore,
+    JsonlTranscriptArchiver,
+    NoOpTranscriptArchiver,
+)
 
-__all__ = ["ARCHIVE_PREFIX", "PERSISTED_MARKER", "CompactionEngine"]
+__all__ = [
+    "ARCHIVE_PREFIX",
+    "ArchiveSnipStage",
+    "BudgetEstimator",
+    "CharBudgetEstimator",
+    "CompactionContext",
+    "CompactionEngine",
+    "CompactionProfile",
+    "CompactionStage",
+    "ComponentOptionSpec",
+    "FileSpillStore",
+    "HistorySummaryStage",
+    "InMemorySpillStore",
+    "JsonlTranscriptArchiver",
+    "LargeOutputSpillStage",
+    "MicroCompactToolStage",
+    "ModelAwareComponent",
+    "NoOpTranscriptArchiver",
+    "PERSISTED_MARKER",
+    "ProfileSpec",
+    "ProportionalFitStage",
+    "SpillStore",
+    "StageSpec",
+    "TranscriptArchiver",
+    "WeightedTokenEstimator",
+    "get_registered_profile",
+    "list_registered_archivers",
+    "list_registered_estimators",
+    "list_registered_profiles",
+    "list_registered_spill_stores",
+    "list_registered_stages",
+    "register_budget_estimator",
+    "register_compaction_profile",
+    "register_compaction_stage",
+    "register_spill_store",
+    "register_transcript_archiver",
+    "safe_tail_boundary",
+    "unregister_compaction_stage",
+]

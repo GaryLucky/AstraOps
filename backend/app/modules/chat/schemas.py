@@ -15,6 +15,8 @@ class Health(BaseModel):
     status: Literal["ok", "setup_required"]
     version: str
     workspace: str
+    workspace_id: str = "default"
+    workspace_path: str = ""
     model_id: str
 
 

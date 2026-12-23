@@ -26,6 +26,7 @@ from backend.app.agent.engines.bus import (
     DomainEvent,
     is_valid_agent_name,
 )
+from backend.app.agent.engines.compaction import CompactionEngine
 from backend.app.agent.engines.skills import SkillEngine
 from backend.app.agent.engines.task_worktree import TaskRecord, TaskWorktreeEngine
 from backend.app.agent.tools.filesystem import build_filesystem_tools
@@ -60,6 +61,7 @@ class TeamEngine:
         task_engine: TaskWorktreeEngine,
         background_engine: BackgroundEngine,
         skill_engine: SkillEngine | None = None,
+        compaction_engine: CompactionEngine | None = None,
     ) -> None:
         self.model = model
         self.permissions = permissions
@@ -67,6 +69,7 @@ class TeamEngine:
         self.task_engine = task_engine
         self.background_engine = background_engine
         self.skill_engine = skill_engine
+        self.compaction_engine = compaction_engine
         self._lock = threading.RLock()
         self._workers: dict[tuple[str, str], _Teammate] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -315,6 +318,10 @@ class TeamEngine:
                         if not stopping:
                             worker.status = "working"
                     if not stopping:
+                        if self.compaction_engine is not None:
+                            history, _ = await self.compaction_engine.prepare_messages(
+                                history, active_request=initial_prompt
+                            )
                         skills_note = ""
                         if self.skill_engine is not None:
                             skills_note = (

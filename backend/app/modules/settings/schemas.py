@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from backend.app.agent.engines.skills import SkillListing, SkillRecord, SkillSource
 
@@ -95,3 +95,44 @@ class CopySkillRequest(BaseModel):
     from_source: SkillSource
     to_source: str
     overwrite: StrictBool = False
+
+
+class EmptyActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DeleteMemoryRecordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str
+
+
+class CronJobItem(BaseModel):
+    id: str
+    cron: str
+    cron_readable: str
+    prompt: str
+    recurring: bool
+    durable: bool
+    thread_id: str
+    thread_title: str
+    last_fired_minute: str
+    next_fire_at: str | None
+    pending_delivery: bool
+    queued_in_ingress: bool
+    status: Literal["active", "pending_delivery", "paused"]
+
+
+class CreateCronJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cron: str = Field(min_length=5, max_length=120)
+    prompt: str = Field(min_length=1, max_length=8000)
+    recurring: StrictBool = True
+    thread_id: str = Field(default="default", min_length=1, max_length=80)
+
+
+class CancelCronJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1, max_length=64)

@@ -1,35 +1,69 @@
-"""CompactionEngine: 5-tier context governance operating on LangChain BaseMessage lists."""
+"""CompactionEngine: Facade & Pipeline Runner over pluggable CompactionStage components."""
 from __future__ import annotations
 
-import hashlib
-import json
+from collections.abc import Sequence
 from pathlib import Path
-import time
+from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import (
-    BaseMessage,
-    HumanMessage,
-    ToolMessage,
-)
+from langchain_core.messages import BaseMessage
+from langchain_core.tools import BaseTool, tool
 
 from backend.app.agent.engines.bus.events import EventBus
-from backend.app.infra.text import extract_message_text, render_message_for_transcript
+from backend.app.agent.engines.compaction.estimators import CharBudgetEstimator
+from backend.app.agent.engines.compaction.protocols import (
+    ARCHIVE_PREFIX,
+    PERSISTED_MARKER,
+    BudgetEstimator,
+    CompactionContext,
+    CompactionProfile,
+    CompactionStage,
+    ModelAwareComponent,
+    SpillStore,
+    TranscriptArchiver,
+)
+from backend.app.agent.engines.compaction.stages import (
+    ArchiveSnipStage,
+    HistorySummaryStage,
+    LargeOutputSpillStage,
+    MicroCompactToolStage,
+    ProportionalFitStage,
+    safe_tail_boundary,
+)
+from backend.app.agent.engines.compaction.stores import (
+    FileSpillStore,
+    JsonlTranscriptArchiver,
+    NoOpTranscriptArchiver,
+)
 
-ARCHIVE_PREFIX = "[Context Summary Archive]"
-PERSISTED_MARKER = "[Persisted large tool output:"
+
+class _EstimateSizeDescriptor:
+    """Supports both `CompactionEngine.estimate_size(msgs)` and instance-level custom estimators."""
+
+    def __get__(self, instance: CompactionEngine | None, owner: type[CompactionEngine]) -> Any:
+        if instance is None:
+            default_est = CharBudgetEstimator()
+            return default_est.estimate_messages
+        return instance.estimator.estimate_messages
+
+
+def _messages_changed(before: Sequence[BaseMessage], after: Sequence[BaseMessage]) -> bool:
+    if len(before) != len(after):
+        return True
+    return any(
+        type(a) is not type(b) or a.content != b.content or a.id != b.id
+        for a, b in zip(before, after)
+    )
 
 
 class CompactionEngine:
-    """Implements AITrace's 5-tier context compaction while preserving tool_call/ToolMessage pairs.
+    """Configurable Chain-of-Responsibility context compaction facade.
 
-    Tiers:
-    1. Large output disk spill (`persist_large_outputs`) -> `.task_outputs/tool-results/`
-    2. Old archive marker pruning (`snip_compact`)
-    3. Older tool result micro-compaction (`micro_compact`, preserving recent N tool results)
-    4. Proportional recent tool result fitting (`fit_tool_results`)
-    5. Transcript archival + LLM history summarization (`compact_history` & `reactive_compact`)
+    Preserves 100% of the legacy 5-tier public API while delegating every concern
+    to pluggable `BudgetEstimator`, `SpillStore`, `TranscriptArchiver`, and `CompactionStage` objects.
     """
+
+    estimate_size = _EstimateSizeDescriptor()
 
     def __init__(
         self,
@@ -37,203 +71,222 @@ class CompactionEngine:
         *,
         model: BaseChatModel | None = None,
         event_bus: EventBus | None = None,
-        context_limit: int = 50000,
-        persist_threshold: int = 30000,
+        context_limit: int = 50_000,
+        persist_threshold: int = 30_000,
         keep_recent_tool_results: int = 3,
+        profile: CompactionProfile = "full",
+        estimator: BudgetEstimator | None = None,
+        spill_store: SpillStore | None = None,
+        archiver: TranscriptArchiver | None = None,
+        stages: Sequence[CompactionStage] | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.transcripts_dir = self.workspace / ".transcripts"
         self.tool_results_dir = self.workspace / ".task_outputs" / "tool-results"
-        self.model = model
+        self._model = model
         self.event_bus = event_bus
         self.context_limit = context_limit
         self.persist_threshold = persist_threshold
         self.keep_recent_tool_results = keep_recent_tool_results
+        self.profile: CompactionProfile = profile
 
-    @staticmethod
-    def estimate_size(messages: list[BaseMessage]) -> int:
-        total = 0
-        for msg in messages:
-            total += len(render_message_for_transcript(msg)) + 16
-        return total
-
-    def _persist_single_output(self, tool_call_id: str, content: str) -> str:
-        self.tool_results_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(f"{tool_call_id}:{len(content)}".encode()).hexdigest()[:12]
-        safe_id = "".join(c for c in tool_call_id if c.isalnum() or c in "-_")[:32] or "tool"
-        out_path = self.tool_results_dir / f"{safe_id}_{digest}.txt"
-        out_path.write_text(content, encoding="utf-8")
-        rel = out_path.relative_to(self.workspace)
-        head = content[:1200]
-        tail = content[-600:] if len(content) > 1800 else ""
-        return (
-            f"{PERSISTED_MARKER} {rel} ({len(content)} chars)]\n"
-            f"--- HEAD ---\n{head}\n"
-            + (f"--- TAIL ---\n{tail}\n" if tail else "")
+        self.estimator: BudgetEstimator = estimator or CharBudgetEstimator()
+        self.spill_store: SpillStore = spill_store or FileSpillStore(self.workspace)
+        self.archiver: TranscriptArchiver = archiver or (
+            NoOpTranscriptArchiver() if profile == "off" else JsonlTranscriptArchiver(self.workspace)
         )
 
+        self._spill_stage = LargeOutputSpillStage(self.spill_store)
+        self._snip_stage = ArchiveSnipStage()
+        self._micro_stage = MicroCompactToolStage()
+        self._fit_stage = ProportionalFitStage()
+        self._summary_stage = HistorySummaryStage(
+            self.archiver, model=self._model, event_bus=self.event_bus
+        )
+
+        if stages is not None:
+            self._stages: list[CompactionStage] = list(stages)
+        else:
+            self._stages = self._default_stages_for_profile(profile)
+
+    def _default_stages_for_profile(self, profile: CompactionProfile) -> list[CompactionStage]:
+        if profile == "off":
+            return []
+        if profile == "fast_no_llm":
+            return [
+                self._spill_stage,
+                self._snip_stage,
+                self._micro_stage,
+                self._fit_stage,
+            ]
+        return [
+            self._spill_stage,
+            self._snip_stage,
+            self._micro_stage,
+            self._fit_stage,
+            self._summary_stage,
+        ]
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: CompactionProfile,
+        workspace: Path,
+        *,
+        model: BaseChatModel | None = None,
+        event_bus: EventBus | None = None,
+        context_limit: int = 50_000,
+        persist_threshold: int = 30_000,
+        keep_recent_tool_results: int = 3,
+        estimator: BudgetEstimator | None = None,
+    ) -> CompactionEngine:
+        return cls(
+            workspace,
+            model=model if profile == "full" else None,
+            event_bus=event_bus,
+            context_limit=context_limit,
+            persist_threshold=persist_threshold,
+            keep_recent_tool_results=keep_recent_tool_results,
+            profile=profile,
+            estimator=estimator,
+        )
+
+    @property
+    def model(self) -> BaseChatModel | None:
+        return self._model
+
+    @model.setter
+    def model(self, value: BaseChatModel | None) -> None:
+        self._model = value
+        self._summary_stage.set_model(value)
+        for stage in self._stages:
+            if isinstance(stage, ModelAwareComponent):
+                stage.set_model(value)
+
+    @property
+    def stages(self) -> tuple[CompactionStage, ...]:
+        return tuple(self._stages)
+
+    def register_stage(self, stage: CompactionStage, *, index: int | None = None) -> None:
+        if isinstance(stage, ModelAwareComponent) and self._model is not None:
+            stage.set_model(self._model)
+        if index is None:
+            self._stages.append(stage)
+        else:
+            self._stages.insert(index, stage)
+
+    def replace_stage(self, name: str, replacement: CompactionStage) -> bool:
+        if isinstance(replacement, ModelAwareComponent) and self._model is not None:
+            replacement.set_model(self._model)
+        for idx, existing in enumerate(self._stages):
+            if existing.name == name:
+                self._stages[idx] = replacement
+                return True
+        return False
+
+    def remove_stage(self, name: str) -> bool:
+        before = len(self._stages)
+        self._stages = [stage for stage in self._stages if stage.name != name]
+        return len(self._stages) < before
+
+    def make_context(self, active_request: str = "", *, reserved_budget: int = 0) -> CompactionContext:
+        return CompactionContext(
+            workspace=self.workspace,
+            estimator=self.estimator,
+            active_request=active_request,
+            context_limit=self.context_limit,
+            reserved_budget=max(0, reserved_budget),
+            persist_threshold=self.persist_threshold,
+            keep_recent_tool_results=self.keep_recent_tool_results,
+        )
+
+    # --- Legacy / direct stage facade methods ---
+
     def persist_large_outputs(self, messages: list[BaseMessage]) -> list[BaseMessage]:
-        """Tier 1: Spill any ToolMessage exceeding `persist_threshold` chars to disk."""
-        updated: list[BaseMessage] = []
-        for msg in messages:
-            if isinstance(msg, ToolMessage):
-                txt = extract_message_text(msg)
-                if len(txt) > self.persist_threshold and not txt.startswith(PERSISTED_MARKER):
-                    preview = self._persist_single_output(msg.tool_call_id, txt)
-                    updated.append(
-                        msg.model_copy(update={"content": preview})
-                    )
-                    continue
-            updated.append(msg)
-        return updated
+        return self._spill_stage.spill_messages(messages, self.persist_threshold)
 
     def snip_compact(self, messages: list[BaseMessage]) -> list[BaseMessage]:
-        """Tier 2: If multiple archive summaries exist, drop everything before the newest archive."""
-        last_archive_idx = -1
-        for idx, msg in enumerate(messages):
-            if isinstance(msg, HumanMessage) and extract_message_text(msg).startswith(ARCHIVE_PREFIX):
-                last_archive_idx = idx
-        if last_archive_idx > 0:
-            return list(messages[last_archive_idx:])
-        return list(messages)
+        return self._snip_stage.snip(messages)
 
     def micro_compact(self, messages: list[BaseMessage], target_chars: int) -> list[BaseMessage]:
-        """Tier 3: Compact older ToolMessages while leaving the N newest ToolMessages untouched."""
-        tool_indices = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
-        protected = set(tool_indices[-self.keep_recent_tool_results :]) if self.keep_recent_tool_results > 0 else set()
-        out = list(messages)
-        for idx in tool_indices:
-            if self.estimate_size(out) <= target_chars:
-                break
-            if idx in protected:
-                continue
-            tm = out[idx]
-            assert isinstance(tm, ToolMessage)
-            txt = extract_message_text(tm)
-            if len(txt) > 240:
-                first_line = next((ln for ln in txt.splitlines() if ln.strip()), "")[:160]
-                compact_txt = f"[compacted tool_result ({len(txt)} chars): {first_line} ...]"
-                out[idx] = tm.model_copy(update={"content": compact_txt})
-        return out
+        return self._micro_stage.compact(messages, target_chars, self.make_context())
 
     def fit_tool_results(self, messages: list[BaseMessage], target_chars: int) -> list[BaseMessage]:
-        """Tier 4: Trim even recent large ToolMessages if still over target_chars."""
-        out = list(messages)
-        for idx in range(len(out)):
-            if self.estimate_size(out) <= target_chars:
-                break
-            msg = out[idx]
-            if isinstance(msg, ToolMessage):
-                txt = extract_message_text(msg)
-                if len(txt) > 800:
-                    trimmed = txt[:500] + f"\n...[trimmed {len(txt) - 700} chars]...\n" + txt[-200:]
-                    out[idx] = msg.model_copy(update={"content": trimmed})
-        return out
+        return self._fit_stage.fit(messages, target_chars, self.make_context())
 
     def write_transcript(self, messages: list[BaseMessage]) -> Path:
-        self.transcripts_dir.mkdir(parents=True, exist_ok=True)
-        path = self.transcripts_dir / f"transcript_{int(time.time() * 1000)}.jsonl"
-        with path.open("w", encoding="utf-8") as handle:
-            for msg in messages:
-                rec = {
-                    "type": msg.type,
-                    "id": msg.id,
-                    "content": render_message_for_transcript(msg),
-                }
-                handle.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        return path
+        archived = self.archiver.archive(messages)
+        if archived is not None:
+            return archived
+        return JsonlTranscriptArchiver(self.workspace).archive(messages)
 
     @staticmethod
     def _safe_tail_boundary(messages: list[BaseMessage], keep_tail: int = 4) -> list[BaseMessage]:
-        """Keep at most `keep_tail` recent messages without splitting AIMessage(tool_calls) from ToolMessages."""
-        if len(messages) <= keep_tail:
-            return list(messages)
-        start = max(0, len(messages) - keep_tail)
-        while start > 0 and isinstance(messages[start], ToolMessage):
-            start -= 1
-        return list(messages[start:])
+        return safe_tail_boundary(messages, keep_tail=keep_tail)
 
     async def compact_history(
         self, messages: list[BaseMessage], active_request: str = ""
     ) -> list[BaseMessage]:
-        """Tier 5: Archive full transcript and summarize older turns into one HumanMessage."""
-        if len(messages) <= 2:
+        if self.profile == "off":
             return list(messages)
-        transcript_path = self.write_transcript(messages)
-        rel_transcript = transcript_path.relative_to(self.workspace)
-        tail = self._safe_tail_boundary(messages, keep_tail=4)
-        head = messages[: len(messages) - len(tail)]
-        if not head:
-            head = messages[:-1]
-            tail = messages[-1:]
-            if isinstance(tail[0], ToolMessage):
-                tail = []
-                head = messages
-
-        rendered_head = "\n\n".join(
-            f"{m.type.upper()}: {render_message_for_transcript(m)}" for m in head
-        )[:24000]
-
-        summary_body = ""
-        if self.model is not None:
-            prompt = (
-                "Summarize the conversation history below concisely for continuing engineering work.\n"
-                "Preserve: active user goal, modified/inspected file paths, key command outputs & exit codes, "
-                "and unfinished next steps.\n\n"
-                f"Active request: {active_request}\n\nHistory:\n{rendered_head}"
-            )
-            try:
-                resp = await self.model.ainvoke([HumanMessage(content=prompt)])
-                summary_body = extract_message_text(resp).strip()
-            except Exception:
-                summary_body = ""
-
-        if not summary_body:
-            summary_body = rendered_head[-2500:]
-
-        archive_msg = HumanMessage(
-            content=(
-                f"{ARCHIVE_PREFIX} (full transcript: {rel_transcript})\n"
-                f"Active request: {active_request or '(continuing)'}\n"
-                f"Summary:\n{summary_body}"
-            ),
-            response_metadata={"astraops_internal": True},
+        return await self._summary_stage.summarize(
+            messages, workspace=self.workspace, active_request=active_request
         )
-        compacted = [archive_msg, *tail]
-        if self.event_bus:
-            await self.event_bus.apublish(
-                "compaction.summarized",
-                {"before_count": len(messages), "after_count": len(compacted), "transcript": str(rel_transcript)},
-                source="compaction",
-            )
-        return compacted
 
     async def reactive_compact(
         self, messages: list[BaseMessage], active_request: str = ""
     ) -> list[BaseMessage]:
         """Emergency compaction triggered on prompt_too_long errors."""
+        if self.profile == "off":
+            return list(messages)
         step1 = self.persist_large_outputs(messages)
-        step2 = self.fit_tool_results(step1, max(4000, self.context_limit // 2))
+        step2 = self.fit_tool_results(step1, max(4_000, self.context_limit // 2))
+        if self.profile == "fast_no_llm":
+            return self.micro_compact(step2, max(2_000, self.context_limit // 2))
         return await self.compact_history(step2, active_request)
 
     async def prepare_messages(
-        self, messages: list[BaseMessage], active_request: str = ""
+        self,
+        messages: list[BaseMessage],
+        active_request: str = "",
+        *,
+        reserved_budget: int = 0,
     ) -> tuple[list[BaseMessage], bool]:
-        """Run the 5-tier pipeline; returns (processed_messages, was_mutated)."""
-        current = self.persist_large_outputs(messages)
-        snipped = self.snip_compact(current)
-        mutated = snipped != messages or any(
-            a.content != b.content for a, b in zip(snipped, messages) if len(snipped) == len(messages)
-        )
-        current = snipped
-
-        if self.estimate_size(current) > self.context_limit:
-            target = int(self.context_limit * 0.8)
-            current = self.micro_compact(current, target)
-            mutated = True
-            if self.estimate_size(current) > self.context_limit:
-                current = self.fit_tool_results(current, target)
-            if self.estimate_size(current) > self.context_limit:
-                current = await self.compact_history(current, active_request)
-
+        """Execute the configured CompactionStage chain; returns (processed_messages, was_mutated)."""
+        if not self._stages:
+            return list(messages), False
+        ctx = self.make_context(active_request=active_request, reserved_budget=reserved_budget)
+        current = list(messages)
+        applied_stages: list[str] = []
+        for stage in self._stages:
+            next_msgs = await stage.apply(current, ctx)
+            if _messages_changed(current, next_msgs):
+                applied_stages.append(stage.name)
+            current = next_msgs
+        mutated = _messages_changed(messages, current)
+        if mutated and applied_stages and self.event_bus is not None:
+            await self.event_bus.apublish(
+                "compaction.pipeline",
+                {
+                    "stages": applied_stages,
+                    "before_count": len(messages),
+                    "after_count": len(current),
+                    "budget_used": ctx.estimate(current),
+                    "effective_limit": ctx.effective_limit,
+                },
+                source="compaction",
+                ephemeral=True,
+            )
         return current, mutated
+
+    def build_compact_tool(self) -> BaseTool | None:
+        """Expose the manual `compact` tool only when history compaction is enabled."""
+        if self.profile == "off":
+            return None
+
+        @tool
+        def compact() -> str:
+            """Request immediate conversation history compaction after this turn completes."""
+            return "[Compaction requested. Completed turn will be summarized.]"
+
+        return compact

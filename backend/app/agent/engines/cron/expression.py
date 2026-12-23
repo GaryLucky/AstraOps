@@ -1,7 +1,7 @@
 """Validation and matching for five-field Cron expressions."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 FIELD_BOUNDS = (
     (0, 59, "minute"),
@@ -93,3 +93,92 @@ def cron_matches(cron: str, dt: datetime) -> bool:
     if not dom_wild and not dow_wild:
         return dom_ok or dow_ok
     return dom_ok and dow_ok
+
+
+def next_cron_occurrence(cron: str, after: datetime | None = None) -> datetime | None:
+    """Compute the next minute strictly after `after` matching the 5-field cron expression."""
+    normalized = validate_cron_expression(cron)
+    minute_f, hour_f, dom_f, month_f, dow_f = normalized.split()
+    base = (after or datetime.now()).replace(second=0, microsecond=0)
+    candidate = base + timedelta(minutes=1)
+    limit = base + timedelta(days=366 * 4)
+
+    while candidate <= limit:
+        if not _field_matches(month_f, candidate.month, 1):
+            candidate = (
+                datetime(candidate.year + 1, 1, 1)
+                if candidate.month == 12
+                else datetime(candidate.year, candidate.month + 1, 1)
+            )
+            continue
+
+        cron_dow = (candidate.weekday() + 1) % 7
+        dom_ok = _field_matches(dom_f, candidate.day, 1)
+        dow_ok = _field_matches(dow_f, cron_dow, 0, is_dow=True)
+        day_ok = (dom_ok or dow_ok) if (dom_f != "*" and dow_f != "*") else (dom_ok and dow_ok)
+        if not day_ok:
+            candidate = (candidate + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+
+        if not _field_matches(hour_f, candidate.hour, 0):
+            candidate = (candidate + timedelta(hours=1)).replace(minute=0)
+            continue
+
+        if not _field_matches(minute_f, candidate.minute, 0):
+            candidate += timedelta(minutes=1)
+            continue
+
+        return candidate
+    return None
+
+
+_WEEKDAY_NAMES = {
+    "0": "日",
+    "1": "一",
+    "2": "二",
+    "3": "三",
+    "4": "四",
+    "5": "五",
+    "6": "六",
+    "7": "日",
+}
+
+
+def describe_cron_expression(cron: str) -> str:
+    """Return a concise human-readable Chinese summary for a 5-field cron expression."""
+    try:
+        normalized = validate_cron_expression(cron)
+    except ValueError:
+        return cron.strip()
+
+    minute_f, hour_f, dom_f, month_f, dow_f = normalized.split()
+
+    if normalized == "* * * * *":
+        return "每分钟触发"
+    if minute_f.startswith("*/") and hour_f == "*" and dom_f == "*" and month_f == "*" and dow_f == "*":
+        return f"每 {minute_f[2:]} 分钟"
+    if minute_f.isdigit() and hour_f == "*" and dom_f == "*" and month_f == "*" and dow_f == "*":
+        m = int(minute_f)
+        return "每小时整点" if m == 0 else f"每小时第 {m:02d} 分"
+    if minute_f.isdigit() and hour_f.startswith("*/") and dom_f == "*" and month_f == "*" and dow_f == "*":
+        return f"每隔 {hour_f[2:]} 小时（:{int(minute_f):02d}）"
+
+    if minute_f.isdigit() and hour_f.isdigit():
+        hhmm = f"{int(hour_f):02d}:{int(minute_f):02d}"
+        if dom_f == "*" and month_f == "*":
+            if dow_f == "*":
+                return f"每天 {hhmm}"
+            if dow_f == "1-5":
+                return f"每周一至周五 {hhmm}"
+            if dow_f in {"0,6", "6,0", "6,7", "7,6"}:
+                return f"每周末 {hhmm}"
+            parts = dow_f.split(",")
+            if all(p in _WEEKDAY_NAMES for p in parts):
+                days = "、".join(_WEEKDAY_NAMES[p] for p in parts)
+                return f"每周{days} {hhmm}"
+        if dom_f.isdigit() and month_f == "*" and dow_f == "*":
+            return f"每月 {int(dom_f)} 日 {hhmm}"
+        if dom_f.isdigit() and month_f.isdigit() and dow_f == "*":
+            return f"每年 {int(month_f)} 月 {int(dom_f)} 日 {hhmm}"
+
+    return f"自定义周期（分:{minute_f} 时:{hour_f} 日:{dom_f} 月:{month_f} 周:{dow_f}）"

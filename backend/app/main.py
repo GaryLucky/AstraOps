@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from functools import partial
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -16,9 +17,11 @@ from backend.app.agent.host import AstraRuntime
 from .core.config import WEB_ALLOWED_HOSTS, WEB_LOCAL_PEERS
 from .core.errors import APIError
 from .core.runtime import build_runtime, runtime_lifespan
+from .core.workspaces import resolve_workspace_slot
 from .modules.chat.router import router
 from .modules.chat.schemas import Health
 from .modules.settings.router import router as settings_router
+from .modules.workspaces.router import router as workspaces_router
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +30,16 @@ def create_app(
     config: AstraConfig | None = None,
     *,
     runtime_factory: Callable[[AstraConfig], AstraRuntime] = build_runtime,
+    workspaces_file: Path | None = None,
+    global_connections_file: Path | None = None,
 ) -> FastAPI:
-    lifespan = partial(runtime_lifespan, config=config, runtime_factory=runtime_factory)
+    lifespan = partial(
+        runtime_lifespan,
+        config=config,
+        runtime_factory=runtime_factory,
+        workspaces_file=workspaces_file,
+        global_connections_file=global_connections_file,
+    )
     app = FastAPI(title="AstraOps Web", version=__version__, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=WEB_ALLOWED_HOSTS)
 
@@ -67,10 +78,14 @@ def create_app(
 
     @app.get("/api/v1/health", tags=["Health"])
     async def health(request: Request) -> Health:
-        settings = request.app.state.config
+        slot = await resolve_workspace_slot(request)
         return Health(
-            status="ok" if request.app.state.chat is not None else "setup_required",
-            version=__version__, workspace=settings.workspace.resolve().name, model_id=settings.model_id,
+            status="ok" if slot.chat is not None else "setup_required",
+            version=__version__,
+            workspace=slot.entry.name,
+            workspace_id=slot.entry.id,
+            workspace_path=str(slot.entry.path),
+            model_id=slot.config.model_id,
         )
 
     @app.get("/health", include_in_schema=False)
@@ -79,6 +94,7 @@ def create_app(
 
     app.include_router(router)
     app.include_router(settings_router)
+    app.include_router(workspaces_router)
 
     return app
 

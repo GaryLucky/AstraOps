@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, ApiError } from './api'
-import type { ApprovalScope, ActivityEvent, CommandSpec, GoalEvent, Health, Message, PermissionMode, Session, SessionSummary, StreamRequest, TodoItem, TurnResult } from './api'
+import type { ApprovalScope, ActivityEvent, CommandSpec, GoalEvent, Health, Message, PermissionMode, Session, SessionSummary, StreamRequest, TodoItem, TurnResult, WorkspaceItem } from './api'
 
 const POLL_INTERVAL_MS = 2400
 const BACKGROUND_SYNC_MS = 3000
@@ -21,7 +21,24 @@ export const statuses: Readonly<Record<string, string>> = {
 export function useStudio() {
   const connection = ref<'connecting' | 'ready' | 'setup' | 'offline'>('connecting')
   const health = ref<Health>()
+  const workspaces = ref<WorkspaceItem[]>([])
+  const activeWorkspaceId = ref<string>(api.getWorkspaceId() || 'default')
+  const activeWorkspace = computed(() =>
+    workspaces.value.find((item) => item.id === activeWorkspaceId.value) ?? workspaces.value[0],
+  )
+  const switchingWorkspace = ref(false)
   const busy = ref(false)
+
+  function threadStorageKey(wsId = activeWorkspaceId.value): string {
+    return 'astraops.thread.' + (wsId || 'default')
+  }
+
+  function loadStoredThreadId(wsId = activeWorkspaceId.value): string | null {
+    const scoped = sessionStorage.getItem(threadStorageKey(wsId))
+    if (scoped) return scoped
+    if (wsId === 'default') return sessionStorage.getItem('astraops.thread')
+    return null
+  }
   const modeChanging = ref(false)
   const renaming = ref(false)
   const preferredMode = ref<PermissionMode>(loadStoredMode())
@@ -120,7 +137,7 @@ export function useStudio() {
     if (session.permission_mode) {
       preferredMode.value = session.permission_mode
     }
-    sessionStorage.setItem('astraops.thread', session.thread_id)
+    sessionStorage.setItem(threadStorageKey(), session.thread_id)
     const index = sessions.value.findIndex((row) => row.thread_id === session.thread_id)
     if (promote || index < 0) {
       sessions.value = [session, ...sessions.value.filter((row) => row.thread_id !== session.thread_id)]
@@ -280,10 +297,23 @@ export function useStudio() {
     }
   }
 
+  async function syncWorkspaceRegistry() {
+    const listing = await api.workspaces()
+    workspaces.value = listing.workspaces
+    const wanted = api.getWorkspaceId()
+    const matched = wanted
+      ? listing.workspaces.find((item) => item.id === wanted && item.available)
+      : undefined
+    const resolvedId = matched ? matched.id : listing.active_id
+    activeWorkspaceId.value = resolvedId
+    api.setWorkspaceId(resolvedId)
+  }
+
   async function refresh() {
     await perform(async () => {
       connection.value = 'connecting'
       try {
+        await syncWorkspaceRegistry()
         health.value = await api.health()
       } catch (error) {
         connection.value = 'offline'
@@ -300,14 +330,14 @@ export function useStudio() {
       const [catalog, list] = await Promise.all([api.commands(), api.sessions()])
       commands.value = catalog
       sessions.value = list.sessions
-      const selectedId = current.value?.thread_id ?? sessionStorage.getItem('astraops.thread')
+      const selectedId = current.value?.thread_id ?? loadStoredThreadId()
       if (selectedId && !sessions.value.some(row => row.thread_id === selectedId)) {
         try {
           updateSession(await api.detail(selectedId))
           return
         } catch (error) {
           if (!(error instanceof ApiError && error.code === 'SESSION_NOT_FOUND')) throw error
-          sessionStorage.removeItem('astraops.thread')
+          sessionStorage.removeItem(threadStorageKey())
         }
       }
       const selected = sessions.value.find((row) => row.thread_id === selectedId) ?? sessions.value[0]
@@ -317,6 +347,107 @@ export function useStudio() {
         current.value = undefined
       }
     })
+  }
+
+  async function reloadWorkspaces() {
+    try {
+      const listing = await api.workspaces()
+      workspaces.value = listing.workspaces
+    } catch {
+      // Non-fatal background refresh
+    }
+  }
+
+  async function switchWorkspace(workspaceId: string): Promise<boolean> {
+    if (!workspaceId || workspaceId === activeWorkspaceId.value || busy.value || switchingWorkspace.value) {
+      return false
+    }
+    switchingWorkspace.value = true
+    window.clearTimeout(pollTimer)
+    try {
+      const listing = await api.activateWorkspace(workspaceId)
+      workspaces.value = listing.workspaces
+      activeWorkspaceId.value = workspaceId
+      api.setWorkspaceId(workspaceId)
+      current.value = undefined
+      sessions.value = []
+      weixinCardId.value = undefined
+      notice.value = undefined
+      commandError.value = ''
+      await refresh()
+      return true
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '切换工作区失败，请稍后重试。'
+      notice.value = { message, error: true }
+      return false
+    } finally {
+      switchingWorkspace.value = false
+    }
+  }
+
+  async function bindNewWorkspace(path: string, name = '', createIfMissing = false): Promise<boolean> {
+    if (busy.value || switchingWorkspace.value) return false
+    switchingWorkspace.value = true
+    window.clearTimeout(pollTimer)
+    try {
+      const res = await api.bindWorkspace(path, name, createIfMissing, true)
+      workspaces.value = res.workspaces
+      activeWorkspaceId.value = res.bound_id
+      api.setWorkspaceId(res.bound_id)
+      current.value = undefined
+      sessions.value = []
+      weixinCardId.value = undefined
+      notice.value = undefined
+      commandError.value = ''
+      await refresh()
+      return true
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '绑定工作区失败，请检查目录路径。'
+      notice.value = { message, error: true }
+      throw error
+    } finally {
+      switchingWorkspace.value = false
+    }
+  }
+
+  async function renameWorkspaceItem(workspaceId: string, name: string): Promise<boolean> {
+    const clean = name.trim()
+    if (!clean) return false
+    try {
+      const res = await api.renameWorkspace(workspaceId, clean)
+      workspaces.value = res.workspaces
+      if (health.value && workspaceId === activeWorkspaceId.value) {
+        health.value = { ...health.value, workspace: clean }
+      }
+      return true
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '修改工作区名称失败。'
+      notice.value = { message, error: true }
+      return false
+    }
+  }
+
+  async function unbindWorkspaceItem(workspaceId: string): Promise<boolean> {
+    if (busy.value || switchingWorkspace.value) return false
+    const wasActive = workspaceId === activeWorkspaceId.value
+    try {
+      const res = await api.unbindWorkspace(workspaceId)
+      workspaces.value = res.workspaces
+      sessionStorage.removeItem(threadStorageKey(workspaceId))
+      if (wasActive) {
+        activeWorkspaceId.value = res.active_id
+        api.setWorkspaceId(res.active_id)
+        current.value = undefined
+        sessions.value = []
+        weixinCardId.value = undefined
+        await refresh()
+      }
+      return true
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '解除工作区绑定失败。'
+      notice.value = { message, error: true }
+      return false
+    }
   }
 
   function selectSession(threadId: string) {
@@ -434,6 +565,8 @@ export function useStudio() {
     commands, timeline, weixinCardId, goalPanels, showTrace, commandError, waiting, canSend,
     permissionMode, modeChanging, setPermissionMode,
     renaming, renameSession,
+    workspaces, activeWorkspaceId, activeWorkspace, switchingWorkspace,
+    reloadWorkspaces, switchWorkspace, bindNewWorkspace, renameWorkspaceItem, unbindWorkspaceItem,
     refresh, selectSession, createSession, send, decide, permissionRevision,
   }
 }

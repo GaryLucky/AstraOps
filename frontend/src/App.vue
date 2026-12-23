@@ -3,12 +3,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PermissionModePicker, { PERMISSION_MODE_OPTIONS } from './PermissionModePicker.vue'
 import PermissionPanel from './PermissionPanel.vue'
 import SettingsPanel from './SettingsPanel.vue'
+import type { SettingsTab } from './SettingsPanel.vue'
+import WorkspaceBindModal from './WorkspaceBindModal.vue'
+import WorkspaceSwitcher from './WorkspaceSwitcher.vue'
 import ChatMessage from './ChatMessage.vue'
 import CommandResult from './CommandResult.vue'
 import GoalCard from './GoalCard.vue'
 import TurnActivity from './TurnActivity.vue'
 import TurnExecution from './TurnExecution.vue'
 import { useStudio } from './useStudio'
+import { ApiError } from './api'
 import type { SkillSummary } from './api'
 
 const {
@@ -17,6 +21,8 @@ const {
   commands, timeline, weixinCardId, goalPanels, showTrace, commandError, waiting, canSend,
   permissionMode, modeChanging, setPermissionMode,
   renaming, renameSession,
+  workspaces, activeWorkspaceId, activeWorkspace, switchingWorkspace,
+  reloadWorkspaces, switchWorkspace, bindNewWorkspace, renameWorkspaceItem, unbindWorkspaceItem,
   refresh, selectSession, createSession, send, decide, permissionRevision,
 } = useStudio()
 
@@ -25,14 +31,42 @@ const currentModeMeta = computed(
 )
 
 const permissions = ref<InstanceType<typeof PermissionPanel>>()
+const bindModal = ref<InstanceType<typeof WorkspaceBindModal>>()
 const counts = ref({ pending: 0, grants: 0 })
 const sidebarOpen = ref(false)
 const settingsOpen = ref(false)
+const bindModalOpen = ref(false)
 const initialSkill = ref<SkillSummary>()
+const initialSettingsTab = ref<SettingsTab>()
 
-function openSettings(skill?: SkillSummary) {
+function openSettings(skill?: SkillSummary, tab?: SettingsTab) {
   initialSkill.value = skill
+  initialSettingsTab.value = tab ?? (skill ? 'skills' : undefined)
   settingsOpen.value = true
+}
+
+async function handleBindSubmit(path: string, name: string, createIfMissing: boolean) {
+  try {
+    const ok = await bindNewWorkspace(path, name, createIfMissing)
+    if (ok) {
+      bindModalOpen.value = false
+    }
+  } catch (err) {
+    const msg = err instanceof ApiError ? err.message : '绑定工作区失败，请检查目录路径。'
+    bindModal.value?.setSubmitting(false, msg)
+  }
+}
+
+async function handleJumpSessionFromSettings(threadId: string) {
+  settingsOpen.value = false
+  await openSession(threadId)
+}
+
+function handleCronChanged() {
+  void reloadWorkspaces()
+  if (!busy.value && ready.value && current.value) {
+    void selectSession(current.value.thread_id)
+  }
 }
 const conversation = ref<HTMLElement>()
 const editor = ref<HTMLTextAreaElement>()
@@ -294,7 +328,18 @@ function onPromptKey(event: KeyboardEvent) {
           :aria-expanded="sidebarOpen"
           @click="sidebarOpen = !sidebarOpen"
         >☰</button>
-        <div class="breadcrumbs"><span>工作区</span><span aria-hidden="true">/</span><strong>{{ health?.workspace || '本地' }}</strong></div>
+        <WorkspaceSwitcher
+          :workspaces="workspaces"
+          :active-id="activeWorkspaceId"
+          :fallback-name="health?.workspace"
+          :disabled="connection === 'connecting' || connection === 'offline' || busy || switchingWorkspace"
+          @select="switchWorkspace"
+          @open-bind="bindModalOpen = true"
+          @open-cron="openSettings(undefined, 'cron')"
+          @rename="renameWorkspaceItem"
+          @unbind="unbindWorkspaceItem"
+          @refresh-list="reloadWorkspaces"
+        />
         <div class="connection">
           <i :class="{ ready, unavailable: connection === 'setup' || connection === 'offline' }" aria-hidden="true"></i>
           <span>{{ connectionLabels[connection] }}</span>
@@ -308,7 +353,12 @@ function onPromptKey(event: KeyboardEvent) {
         <div v-if="!timeline.length && !approval && !historyActivity.length && !activityPanels.size" class="empty">
           <span class="empty-mark" aria-hidden="true">✦</span>
           <h1>今天要处理什么？</h1>
-          <p>在当前工作区提问、排查问题或设置一个可验证的目标。</p>
+          <p>
+            当前工作区：<strong>{{ activeWorkspace?.name || health?.workspace || '本地' }}</strong>
+            <code v-if="activeWorkspace?.path || health?.workspace_path" class="empty-ws-path">
+              {{ activeWorkspace?.path || health?.workspace_path }}
+            </code>
+          </p>
           <div class="examples" aria-label="示例提示词">
             <button v-for="example in examples" :key="example.title" type="button" :disabled="!canCompose" @click="useExample(example.prompt)">
               <strong>{{ example.title }}</strong><span>{{ example.hint }}</span>
@@ -324,7 +374,7 @@ function onPromptKey(event: KeyboardEvent) {
           />
           <template v-for="row in timeline" :key="(current?.thread_id ?? '') + ':' + (row.kind === 'message' ? row.index : 'c' + row.id)">
             <CommandResult v-if="row.kind === 'command'" :card="row.card" :live-weixin="weixinCardId === row.id" :commands="commands" :busy="busy"
-              @fill="useExample" @run="send" @open="openSession" @manage-skill="openSettings" />
+              @fill="useExample" @run="send" @open="openSession" @manage-skill="openSettings" @manage-cron="openSettings(undefined, 'cron')" />
             <template v-else>
               <ChatMessage :message="row.message" />
               <GoalCard v-if="goalPanels.has(row.index)" :events="goalPanels.get(row.index)!"
@@ -435,15 +485,39 @@ function onPromptKey(event: KeyboardEvent) {
         <div><dt>消息</dt><dd>{{ current?.message_count ?? '—' }}</dd></div>
         <div><dt>Tokens</dt><dd>{{ current?.tokens.toLocaleString() ?? '—' }}</dd></div>
         <div><dt>权限模式</dt><dd>{{ currentModeMeta.title }}</dd></div>
+        <div><dt>工作区</dt><dd :title="activeWorkspace?.path || health?.workspace_path">{{ activeWorkspace?.name || health?.workspace || '—' }}</dd></div>
         <div v-if="current"><dt>权限管理</dt><dd class="command-actions">
           <button type="button" @click="permissions?.toggle()">待审批 {{ counts.pending }} · 授权 {{ counts.grants }}</button>
         </dd></div>
-        <div><dt>定时任务</dt><dd>{{ current ? (current.scheduled_jobs ?? 0) : '—' }}</dd></div>
+        <div><dt>定时任务</dt><dd class="command-actions">
+          <button
+            type="button"
+            :disabled="connection === 'connecting' || connection === 'offline'"
+            @click="openSettings(undefined, 'cron')"
+          >当前 {{ current ? (current.scheduled_jobs ?? 0) : 0 }} · 查看工作区</button>
+        </dd></div>
         <div><dt>活动目标</dt><dd>{{ current?.goal || '—' }}</dd></div>
       </dl>
       <span class="version">v{{ health?.version || '0.1' }}</span>
     </aside>
-    <SettingsPanel v-if="settingsOpen" :initial-skill="initialSkill" :setup="connection === 'setup'"
-      @model-saved="refresh" @close="settingsOpen = false" />
+    <SettingsPanel
+      v-if="settingsOpen"
+      :key="activeWorkspaceId + ':' + (initialSettingsTab || 'default')"
+      :initial-skill="initialSkill"
+      :initial-tab="initialSettingsTab"
+      :current-thread-id="current?.thread_id"
+      :workspace-name="activeWorkspace?.name || health?.workspace"
+      :setup="connection === 'setup'"
+      @model-saved="refresh"
+      @open-session="handleJumpSessionFromSettings"
+      @cron-changed="handleCronChanged"
+      @close="settingsOpen = false"
+    />
+    <WorkspaceBindModal
+      v-if="bindModalOpen"
+      ref="bindModal"
+      @close="bindModalOpen = false"
+      @bind="handleBindSubmit"
+    />
   </div>
 </template>

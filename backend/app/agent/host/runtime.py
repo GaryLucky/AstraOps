@@ -116,6 +116,7 @@ class AstraRuntime:
         effective_aux = aux_model
         if effective_aux is None and not isinstance(self.worker_model, ScriptedChatModel):
             effective_aux = self.worker_model
+        self.aux_model: BaseChatModel | None = effective_aux
 
         # 1. Bus Engine (#1) + Durable Call-Chain Flight Recorder
         self.bus = AstraBus(self.workspace, default_thread_id=default_thread_id)
@@ -128,7 +129,12 @@ class AstraRuntime:
         )
 
         # 2. Domain Engines (#2 - #12)
-        self.memory = MemoryEngine(self.workspace, model=effective_aux, event_bus=self.bus.events)
+        self.memory = MemoryEngine.from_mode(
+            config.memory_mode,
+            self.workspace,
+            model=effective_aux,
+            event_bus=self.bus.events,
+        )
         self.skills = SkillEngine(
             self.workspace,
             fallback_dir=config.skills_fallback_dir,
@@ -141,13 +147,26 @@ class AstraRuntime:
             shell_approval=shell_approval,
             builtin_skill_names=self.skills.builtin_names,
         )
-        self.compaction = CompactionEngine(
+        self.compaction = CompactionEngine.from_profile(
+            config.compaction_mode,
             self.workspace,
             model=effective_aux,
             event_bus=self.bus.events,
             context_limit=config.context_limit,
             persist_threshold=config.persist_threshold,
             keep_recent_tool_results=config.keep_recent_tool_results,
+        )
+        teammate_compaction = (
+            None
+            if config.compaction_mode == "off"
+            else CompactionEngine.from_profile(
+                "fast_no_llm",
+                self.workspace,
+                event_bus=self.bus.events,
+                context_limit=config.context_limit,
+                persist_threshold=config.persist_threshold,
+                keep_recent_tool_results=config.keep_recent_tool_results,
+            )
         )
         self.cron = CronEngine(self.workspace, self.bus)
         self.background = BackgroundEngine(self.workspace, self.bus)
@@ -187,6 +206,7 @@ class AstraRuntime:
             task_engine=self.tasks,
             background_engine=self.background,
             skill_engine=self.skills,
+            compaction_engine=teammate_compaction,
         )
 
         # Read-only subagent
@@ -220,10 +240,37 @@ class AstraRuntime:
         self.graph = graph
         self.worker_model, self.fallback_model = worker, fallback
         self.evaluator_model, self.reviewer_model = evaluator, reviewer
+        self.aux_model = worker
         self.goal.evaluator.model = evaluator
         self.permissions.reviewer.model = reviewer
         self.memory.model = self.compaction.model = worker
         self.team.model = self.subagent.model = self.workflow.model = worker
+
+    def apply_context_settings(self, settings: Any) -> None:
+        """Hot-swap pluggable CompactionEngine and MemoryEngine components while holding operation lock."""
+        from backend.app.core.context_settings import (
+            instantiate_compaction_engine,
+            instantiate_memory_engine,
+        )
+
+        new_comp, new_team_comp = instantiate_compaction_engine(
+            settings.compaction,
+            self.workspace,
+            model=self.aux_model,
+            event_bus=self.bus.events,
+        )
+        new_mem = instantiate_memory_engine(
+            settings.memory,
+            self.workspace,
+            model=self.aux_model,
+            event_bus=self.bus.events,
+            previous_repository=self.memory.repository,
+        )
+        self.compaction = new_comp
+        self.team.compaction_engine = new_team_comp
+        self.memory = new_mem
+        self._base_tools = self._assemble_builtin_tools()
+        self.graph = self._build_graph(self.config, self.worker_model, self.fallback_model)
 
     def _build_graph(self, config: AstraConfig, worker: BaseChatModel, fallback: BaseChatModel | None):
         return build_main_agent_graph(
@@ -258,7 +305,11 @@ class AstraRuntime:
             background_engine=self.background,
             include_write_tools=True,
             include_todo_and_compact=True,
+            include_compact=False,
         )
+        compact_tool = self.compaction.build_compact_tool()
+        if compact_tool is not None:
+            fs_tools.append(compact_tool)
         task_tools = build_task_worktree_tools(self.tasks, default_owner="agent")
         wf_tool = self.workflow.build_tool()
         team_tools = self.team.build_lead_tools()

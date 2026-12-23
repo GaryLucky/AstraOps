@@ -2,7 +2,78 @@ export interface Health {
   status: 'ok' | 'setup_required'
   version: string
   workspace: string
+  workspace_id?: string
+  workspace_path?: string
   model_id: string
+}
+
+export interface WorkspaceItem {
+  id: string
+  name: string
+  path: string
+  is_default: boolean
+  active: boolean
+  exists: boolean
+  available: boolean
+  loaded: boolean
+  busy: boolean
+  scheduled_jobs: number
+  last_used_at: number
+}
+
+export interface WorkspaceListResponse {
+  active_id: string
+  workspaces: WorkspaceItem[]
+}
+
+export interface DirectoryRootItem {
+  kind: 'bookmark' | 'drive'
+  label: string
+  path: string
+}
+
+export interface DirectoryEntryItem {
+  name: string
+  path: string
+  is_git: boolean
+  is_astraops: boolean
+}
+
+export interface DirectoryBrowseResponse {
+  current: string
+  parent: string | null
+  roots: DirectoryRootItem[]
+  directories: DirectoryEntryItem[]
+}
+
+export interface CronSessionOption {
+  thread_id: string
+  title: string
+}
+
+export interface CronJobItem {
+  id: string
+  cron: string
+  cron_readable: string
+  prompt: string
+  recurring: boolean
+  durable: boolean
+  thread_id: string
+  thread_title: string
+  last_fired_minute: string
+  next_fire_at: string | null
+  pending_delivery: boolean
+  queued_in_ingress: boolean
+  status: 'active' | 'pending_delivery' | 'paused'
+}
+
+export interface CronListResponse {
+  workspace_id: string
+  workspace_name: string
+  scheduler_running: boolean
+  store_path: string
+  sessions: CronSessionOption[]
+  jobs: CronJobItem[]
 }
 
 export type ModelProvider = 'openai' | 'anthropic' | 'deepseek'
@@ -56,6 +127,96 @@ export interface SkillDetail extends SkillListing {
 export interface SkillsCatalog {
   roots: Record<SkillSource, string | null>
   skills: SkillListing[]
+}
+
+export interface ContextOptionSpec {
+  name: string
+  label: string
+  description: string
+}
+
+export interface CompactionStageSpec extends ContextOptionSpec {
+  order: number
+  requires_llm: boolean
+  default_enabled: boolean
+}
+
+export interface CompactionProfileSpec extends ContextOptionSpec {
+  stages: Record<string, boolean>
+}
+
+export interface MemoryFilterSpec extends ContextOptionSpec {
+  default_enabled: boolean
+}
+
+export interface ContextCatalog {
+  compaction: {
+    profiles: CompactionProfileSpec[]
+    stages: CompactionStageSpec[]
+    estimators: ContextOptionSpec[]
+    spill_stores: ContextOptionSpec[]
+    archivers: ContextOptionSpec[]
+  }
+  memory: {
+    modes: ContextOptionSpec[]
+    repositories: ContextOptionSpec[]
+    filters: MemoryFilterSpec[]
+  }
+}
+
+export interface CompactionSettings {
+  profile: string
+  stages: Record<string, boolean>
+  estimator: string
+  spill_store: string
+  archiver: string
+  context_limit: number
+  persist_threshold: number
+  keep_recent_tool_results: number
+  teammate_compaction: boolean
+}
+
+export interface MemorySettings {
+  mode: 'hybrid' | 'keyword' | 'off'
+  repository: 'markdown' | 'in_memory' | 'null'
+  enable_turn_cache: boolean
+  filters: Record<string, boolean>
+  recall_char_limit: number
+  consolidate_threshold: number
+}
+
+export interface ContextSettings {
+  compaction: CompactionSettings
+  memory: MemorySettings
+}
+
+export interface MemoryRuntimeStats {
+  enabled: boolean
+  hits: number
+  misses: number
+  revision: number
+  record_count: number
+}
+
+export interface ContextStats {
+  active_stages: string[]
+  teammate_compaction_active: boolean
+  compact_tool_bound: boolean
+  memory: MemoryRuntimeStats
+}
+
+export interface ContextSettingsResponse {
+  catalog: ContextCatalog
+  settings: ContextSettings
+  stats: ContextStats
+}
+
+export interface MemoryRecordItem {
+  filename: string
+  name: string
+  description: string
+  type: string
+  body: string
 }
 export interface PermissionGrant {
   id: string
@@ -222,15 +383,29 @@ export class ApiError extends Error {
   }
 }
 
-type RequestBody = Record<string, string | boolean>
+type RequestBody = Record<string, unknown>
 type ErrorPayload = { code?: string; message?: string }
+
+const WORKSPACE_STORAGE_KEY = 'astraops.workspace'
+let activeWorkspaceHeader = localStorage.getItem(WORKSPACE_STORAGE_KEY) || ''
+
+function workspaceHeaders(extra?: Record<string, string>): Record<string, string> | undefined {
+  const headers: Record<string, string> = { ...(extra ?? {}) }
+  if (activeWorkspaceHeader) {
+    headers['X-AstraOps-Workspace'] = activeWorkspaceHeader
+  }
+  return Object.keys(headers).length ? headers : undefined
+}
 
 async function fetchApi(path: string, body?: RequestBody, signal?: AbortSignal): Promise<Response> {
   let response: Response
   try {
-    response = await fetch('/api/v1' + path, body === undefined ? { signal } : {
+    response = await fetch('/api/v1' + path, body === undefined ? {
+      headers: workspaceHeaders(),
+      signal,
+    } : {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: workspaceHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal,
     })
@@ -328,4 +503,51 @@ export const api = {
     request<{ deleted: boolean }>('/skills/delete', { source, name }),
   copySkill: (name: string, from_source: SkillSource, to_source: 'workspace' | 'global', overwrite = false) =>
     request<SkillListing>('/skills/copy', { name, from_source, to_source, overwrite }),
+  contextSettings: () => request<ContextSettingsResponse>('/context-settings'),
+  saveContextSettings: (settings: ContextSettings) =>
+    request<ContextSettingsResponse>('/context-settings', settings as unknown as RequestBody),
+  resetContextSettings: () => request<ContextSettingsResponse>('/context-settings/reset', {}),
+  clearMemoryCache: () => request<{ cleared: boolean; stats: ContextStats }>('/memory/cache/clear', {}),
+  memoryRecords: () => request<{ records: MemoryRecordItem[]; stats: ContextStats }>('/memory/records'),
+  deleteMemoryRecord: (filename: string) =>
+    request<{ deleted: boolean; records: MemoryRecordItem[]; stats: ContextStats }>('/memory/delete', { filename }),
+  consolidateMemory: () =>
+    request<{ consolidated: number; records: MemoryRecordItem[]; stats: ContextStats }>('/memory/consolidate', {}),
+  getWorkspaceId: () => activeWorkspaceHeader,
+  setWorkspaceId: (workspaceId: string) => {
+    activeWorkspaceHeader = workspaceId.trim()
+    if (activeWorkspaceHeader) {
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, activeWorkspaceHeader)
+    } else {
+      localStorage.removeItem(WORKSPACE_STORAGE_KEY)
+    }
+  },
+  workspaces: () => request<WorkspaceListResponse>('/workspaces'),
+  bindWorkspace: (path: string, name = '', create_if_missing = false, activate = true) =>
+    request<WorkspaceListResponse & { bound_id: string }>('/workspaces', {
+      path,
+      name,
+      create_if_missing,
+      activate,
+    }),
+  activateWorkspace: (workspace_id: string) =>
+    request<WorkspaceListResponse>('/workspaces/activate', { workspace_id }),
+  renameWorkspace: (workspace_id: string, name: string) =>
+    request<WorkspaceListResponse>('/workspaces/rename', { workspace_id, name }),
+  unbindWorkspace: (workspace_id: string) =>
+    request<WorkspaceListResponse>('/workspaces/unbind', { workspace_id }),
+  browseDirectories: (path?: string) =>
+    request<DirectoryBrowseResponse>(
+      '/workspaces/browse' + (path ? '?' + new URLSearchParams({ path }) : ''),
+    ),
+  mkdirInDirectory: (parent_path: string, folder_name: string) =>
+    request<DirectoryBrowseResponse & { created: string }>('/workspaces/mkdir', {
+      parent_path,
+      folder_name,
+    }),
+  crons: () => request<CronListResponse>('/crons'),
+  createCron: (payload: { cron: string; prompt: string; recurring: boolean; thread_id: string }) =>
+    request<CronListResponse & { created_id: string }>('/crons', payload),
+  cancelCron: (job_id: string) =>
+    request<CronListResponse & { cancelled: boolean }>('/crons/cancel', { job_id }),
 }

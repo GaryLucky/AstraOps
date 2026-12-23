@@ -32,6 +32,7 @@ def build_filesystem_tools(
     on_todos_updated: Callable[[list[dict[str, str]]], None] | None = None,
     include_write_tools: bool = True,
     include_todo_and_compact: bool = True,
+    include_compact: bool | None = None,
 ) -> list[BaseTool]:
     """Create workspace-sandboxed LangChain tools bound to a dynamic cwd resolver."""
 
@@ -154,11 +155,15 @@ def build_filesystem_tools(
             summary = ", ".join(f"[{t['status']}] {t['content']}" for t in normalized) or "(empty)"
             return f"Updated {len(normalized)} todo(s): {summary}", normalized
 
+        tools.append(todo_write)
+
+    if include_todo_and_compact if include_compact is None else include_compact:
+
         @tool
         def compact() -> str:
             """Request immediate conversation history compaction after this turn completes."""
             return "[Compaction requested. Completed turn will be summarized.]"
 
-        tools.extend([todo_write, compact])
+        tools.append(compact)
 
     return tools

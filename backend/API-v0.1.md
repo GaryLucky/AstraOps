@@ -32,6 +32,23 @@ FastAPI 和 Vue 工作台分别启动。本机启动示例使用 FastAPI 的 `12
 | POST | `/skills/delete` | `{"source":"workspace" \| "global","name":"…"}` | 200 · `{"deleted":true}`，删除工作区/全局 skill |
 | POST | `/skills/enabled` | `{"source":"builtin" \| "workspace" \| "global","name":"…","enabled":false}` | 200 · 返回更新后的 `SkillListingItem`，重复设置相同状态时保持幂等 |
 | POST | `/skills/copy` | `{"name":"…","from_source":"…","to_source":"workspace" \| "global","overwrite":false}` | 200 · `SkillListingItem`，跨层复制/提升 skill |
+| GET | `/context-settings` | 无 | 200 · 返回上下文工程动态组件目录 `catalog`、当前配置 `settings` 与实时运行指标 `stats` |
+| POST | `/context-settings` | `ContextSettings` | 200 · 保存至 `.agent/context-settings.json` 并热生效压缩与记忆组件 |
+| POST | `/context-settings/reset` | `{}` | 200 · 恢复默认上下文工程配置并热生效 |
+| POST | `/memory/cache/clear` | `{}` | 200 · 清空回合级记忆召回缓存并返回最新 `stats` |
+| GET | `/memory/records` | 无 | 200 · 返回当前记忆仓库中的全部记忆条目 `records` 与 `stats` |
+| POST | `/memory/delete` | `{"filename":"…"}` | 200 · 删除指定记忆条目并同步索引与 `BaseStore` |
+| POST | `/memory/consolidate` | `{}` | 200 · 手动触发一次记忆合并整理 |
+| GET | `/crons` | 无 | 200 · 返回当前工作区的定时任务列表 `jobs`（含中文语义、上次/下次触发时间、归属会话）、调度器状态与 `.scheduled_tasks.json` 路径 |
+| POST | `/crons` | `{"cron":"…","prompt":"…","recurring":true,"thread_id":"…"}` | 200 · 在当前工作区新建定时任务并返回最新快照 |
+| POST | `/crons/cancel` | `{"job_id":"…"}` | 200 · 取消当前工作区定时任务并清理入站队列中的待消费事件 |
+| GET | `/workspaces` | 无 | 200 · 返回已绑定的全部本机工作区列表 `workspaces` 与当前活动 `active_id` |
+| POST | `/workspaces` | `{"path":"…","name":"…","create_if_missing":false,"activate":true}` | 200 · 绑定新的本机工作区目录（每个工作区会话、记忆、压缩配置、Skills 与定时任务物理隔离，模型密钥自动继承） |
+| POST | `/workspaces/activate` | `{"workspace_id":"…"}` | 200 · 切换默认活动工作区（客户端也可通过 `X-AstraOps-Workspace` 请求头按请求指定目标工作区） |
+| POST | `/workspaces/rename` | `{"workspace_id":"…","name":"…"}` | 200 · 修改工作区显示别名 |
+| POST | `/workspaces/unbind` | `{"workspace_id":"…"}` | 200 · 解除外部工作区绑定并释放进程锁（不删除磁盘文件与历史数据） |
+| GET | `/workspaces/browse` | `path` 可选查询参数 | 200 · 本机盘符或子目录列表（含 Git 仓库与 AstraOps 初始化标识） |
+| POST | `/workspaces/mkdir` | `{"parent_path":"…","folder_name":"…"}` | 200 · 在本机父目录下创建新文件夹并返回目录视图 |
 | GET | `/permissions/pending` | `thread_id` 查询参数 | 200 · 返回当前会话权限模式 `mode`、待审批项 `pending` 与有效授权 `grants` |
 | POST | `/permissions/mode` | `{"thread_id":"…","mode":"read_only" \| "auto" \| "auto_review" \| "ai_full"}` | 200 · 切换当前会话权限模式（只读 / 默认 / 自动审批 / 全权 AI 闭环审批） |
 | POST | `/chat` | `{"thread_id":"…","prompt":"…"}` | 200 · `TurnResult` |

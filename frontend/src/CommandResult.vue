@@ -9,7 +9,7 @@ import TurnActivity from './TurnActivity.vue'
 import { statuses } from './useStudio'
 
 defineProps<{ card: CommandCard; commands: CommandSpec[]; busy: boolean; liveWeixin: boolean }>()
-defineEmits<{ fill: [text: string]; run: [text: string]; open: [threadId: string]; manageSkill: [item: SkillSummary] }>()
+defineEmits<{ fill: [text: string]; run: [text: string]; open: [threadId: string]; manageSkill: [item: SkillSummary]; manageCron: [] }>()
 </script>
 
 <template>
@@ -27,6 +27,7 @@ defineEmits<{ fill: [text: string]; run: [text: string]; open: [threadId: string
       <div class="command-actions">
         <button v-for="(text, action) in { 查看目标: '/goal', 调用记录: '/trace', 刷新状态: '/status' }"
           :key="text" type="button" :disabled="busy" @click="$emit('run', text)">{{ action }}</button>
+        <button type="button" @click="$emit('manageCron')">定时任务 ({{ card.scheduled_jobs }})</button>
       </div>
     </template>
     <GoalCard v-if="card.goal" :events="card.goal.events" :status="card.status ?? undefined" />
